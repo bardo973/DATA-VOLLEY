@@ -252,6 +252,22 @@ def net_image(point=None, actions=None):
 
 
 
+def attack_start_from_setting(actions, match_id, set_no):
+    """Lega solo l'alzata immediatamente precedente, nella stessa partita e set."""
+    recent = next((a for a in reversed(actions) if a['match_id'] == match_id and a['set'] == set_no), None)
+    if not recent or recent['skill'] != 'Palleggio' or recent['outcome'] == 'Errore (0)':
+        return None
+    point = recent.get('set_point')
+    if not point:
+        return None
+    # La foto della rete è frontale, il campo è dall'alto: trasferisce la
+    # posizione lungo la rete, non l'altezza della palla. Sinistra -> alto.
+    fraction = (point['x'] - NET_BOUNDS[0]) / (NET_BOUNDS[2] - NET_BOUNDS[0])
+    fraction = max(0.0, min(1.0, fraction))
+    return {'start': {'x': 0.5, 'y': (56 + fraction * (399.5 - 56)) / 457},
+            'setting_id': recent['id']}
+
+
 def attack_color(outcome):
     return '#1676df' if outcome=='Punto' else ('#ffffff' if outcome=='In gioco' else '#d82525')
 
@@ -930,6 +946,8 @@ def main():
             st.subheader(label_player(players[pid]))
             state = st.session_state.get('court_dialog', {})
             selected_skill = state.get('skill')
+            if selected_skill is not None and state.get('outcome') is not None:
+                confirmation_area = st.container()
             if selected_skill is None:
                 st.write('1. Scegli il fondamentale')
                 columns = st.columns(2)
@@ -942,7 +960,7 @@ def main():
                 columns = st.columns(2)
                 for i, outcome in enumerate(OUTCOMES[selected_skill]):
                     if columns[i % 2].button(outcome, key='dialog_result_' + selected_skill + outcome, use_container_width=True, type='primary'):
-                        state.update(outcome=outcome, body_zone=None, body_point=None, body_nonce=uid(), body_event=None, set_point=None, net_event=None, reception_point=None, reception_event=None, attack_path={}, attack_event=None, attack_revision=0)
+                        state.update(outcome=outcome, body_zone=None, body_point=None, body_nonce=uid(), body_event=None, set_point=None, net_event=None, reception_point=None, reception_event=None, attack_path={}, attack_event=None, attack_revision=0, attack_auto_checked=False, attack_setting_id=None)
                         st.session_state['court_dialog'] = state
                         st.rerun(scope='fragment')
                 if st.button('← Torna ai fondamentali'):
@@ -950,8 +968,18 @@ def main():
                     st.rerun(scope='fragment')
             elif selected_skill == 'Attacco':
                 trajectory=state.setdefault('attack_path',{})
+                if not state.get('attack_auto_checked'):
+                    automatic = attack_start_from_setting(data['actions'], mid, set_no)
+                    if automatic and not trajectory.get('start'):
+                        trajectory['start'] = automatic['start']
+                        state['attack_setting_id'] = automatic['setting_id']
+                    state['attack_auto_checked'] = True
                 st.write('3. Scegli partenza e arrivo della palla')
-                st.caption('Primo clic: partenza. Secondo clic: arrivo. Puoi scegliere qualsiasi punto dell’immagine, anche all’esterno del campo.')
+                if state.get('attack_setting_id'):
+                    st.caption('Partenza ripresa dall’ultima alzata: clicca solo sull’arrivo e conferma in alto. Puoi correggere la partenza scegliendo Partenza.')
+                    st.caption('La posizione lungo la rete è riportata sulla linea centrale del campo: sinistra della foto rete = alto del campo. L’altezza non è una distanza sul campo.')
+                else:
+                    st.caption('Nessuna alzata immediatamente precedente con punto: scegli prima partenza e poi arrivo. Conferma in alto. Puoi cliccare anche fuori campo.')
                 st.caption('Blu: punto · Bianco: palla neutra / in gioco · Rosso: errore o attacco murato. La freccia indica l’arrivo.')
                 positions=['Partenza','Arrivo']
                 default=0 if not trajectory.get('start') else 1
@@ -979,13 +1007,14 @@ def main():
                     st.info('Partenza selezionata. Ora clicca sul punto di arrivo.')
                 elif trajectory.get('end'):
                     st.info('Arrivo selezionato. Imposta anche la partenza.')
-                left,right=st.columns(2)
-                if left.button('Salva attacco e traiettoria',key='save_attack_path',type='primary',disabled=not(trajectory.get('start') and trajectory.get('end')),use_container_width=True):
-                    record_action(pid,selected_skill,state['outcome'],attack_path=copy.deepcopy(trajectory))
-                if right.button('Salva senza traiettoria',key='save_attack_without_path',use_container_width=True):
-                    record_action(pid,selected_skill,state['outcome'])
+                with confirmation_area:
+                    left,right=st.columns(2)
+                    if left.button('Salva attacco e traiettoria',key='save_attack_path',type='primary',disabled=not(trajectory.get('start') and trajectory.get('end')),use_container_width=True):
+                        record_action(pid,selected_skill,state['outcome'],attack_path=copy.deepcopy(trajectory))
+                    if right.button('Salva senza traiettoria',key='save_attack_without_path',use_container_width=True):
+                        record_action(pid,selected_skill,state['outcome'])
                 if st.button('Azzera i due punti',key='reset_attack_path'):
-                    state.update(attack_path={},attack_revision=state.get('attack_revision',0)+1)
+                    state.update(attack_path={},attack_revision=state.get('attack_revision',0)+1,attack_setting_id=None,attack_auto_checked=True)
                     st.rerun(scope='fragment')
                 if st.button('← Cambia esito',key='back_attack_result'):
                     state.update(outcome=None,attack_path={})
@@ -1015,11 +1044,12 @@ def main():
                 state['body_zone']=region
                 if state.get('reception_point'):
                     st.success('Pallino selezionato. Clicca di nuovo per spostarlo.')
-                left,right=st.columns(2)
-                if left.button('Salva ricezione e pallino',key='save_reception_point',type='primary',disabled=state.get('reception_point') is None,use_container_width=True):
-                    record_action(pid,selected_skill,state['outcome'],body_zone=state.get('body_zone'),reception_point=state['reception_point'])
-                if right.button('Salva senza pallino',key='save_reception_without_point',use_container_width=True):
-                    record_action(pid,selected_skill,state['outcome'],body_zone=state.get('body_zone'))
+                with confirmation_area:
+                    left,right=st.columns(2)
+                    if left.button('Salva ricezione e pallino',key='save_reception_point',type='primary',disabled=state.get('reception_point') is None,use_container_width=True):
+                        record_action(pid,selected_skill,state['outcome'],body_zone=state.get('body_zone'),reception_point=state['reception_point'])
+                    if right.button('Salva senza pallino',key='save_reception_without_point',use_container_width=True):
+                        record_action(pid,selected_skill,state['outcome'],body_zone=state.get('body_zone'))
                 if st.button('← Cambia esito',key='back_reception_result'):
                     state.update(outcome=None,reception_point=None)
                     st.rerun(scope='fragment')
@@ -1049,11 +1079,12 @@ def main():
                     st.warning(state['net_warning'])
                 if state.get('set_point'):
                     st.success('Punto dell’alzata selezionato: pallino giallo sulla rete.')
-                left,right = st.columns(2)
-                if left.button('Salva alzata e punto',key='save_setting_point',type='primary',disabled=state.get('set_point') is None,use_container_width=True):
-                    record_action(pid,selected_skill,state['outcome'],set_point=state['set_point'])
-                if right.button('Salva senza punto',key='save_setting_without_point',use_container_width=True):
-                    record_action(pid,selected_skill,state['outcome'])
+                with confirmation_area:
+                    left,right = st.columns(2)
+                    if left.button('Salva alzata e punto',key='save_setting_point',type='primary',disabled=state.get('set_point') is None,use_container_width=True):
+                        record_action(pid,selected_skill,state['outcome'],set_point=state['set_point'])
+                    if right.button('Salva senza punto',key='save_setting_without_point',use_container_width=True):
+                        record_action(pid,selected_skill,state['outcome'])
                 if st.button('← Cambia esito',key='back_setting_result'):
                     state.update(outcome=None,set_point=None)
                     st.rerun(scope='fragment')
@@ -1091,11 +1122,12 @@ def main():
                     st.success('Zona selezionata: ' + state['body_zone'])
                 else:
                     st.caption('Clicca sulla sagoma oppure salva senza indicare una zona.')
-                left, right = st.columns(2)
-                if left.button('Salva azione e zona', key='save_body_action', type='primary', use_container_width=True):
-                    record_action(pid, selected_skill, state['outcome'], state.get('body_zone'), state.get('body_point'))
-                if right.button('Salva senza zona', key='save_without_body', use_container_width=True):
-                    record_action(pid, selected_skill, state['outcome'])
+                with confirmation_area:
+                    left, right = st.columns(2)
+                    if left.button('Salva azione e zona', key='save_body_action', type='primary', use_container_width=True):
+                        record_action(pid, selected_skill, state['outcome'], state.get('body_zone'), state.get('body_point'))
+                    if right.button('Salva senza zona', key='save_without_body', use_container_width=True):
+                        record_action(pid, selected_skill, state['outcome'])
                 if st.button('← Cambia esito'):
                     state.update(outcome=None, body_zone=None, body_point=None)
                     st.rerun(scope='fragment')
@@ -1280,6 +1312,7 @@ def main():
                 body_options = [None] + BODY_ZONES
                 corrected_body = st.selectbox('Zona del corpo corretta', body_options, index=body_options.index(a.get('body_zone')),
                     format_func=lambda z: z or 'Non indicata / non pertinente', key='correct_body_' + aid)
+                correction_area = st.container()
                 attack_edit_key='attack_edit_' + aid
                 if new_skill=='Attacco':
                     st.session_state.setdefault(attack_edit_key,copy.deepcopy(a.get('attack_path') or {}))
@@ -1349,36 +1382,37 @@ def main():
                     if st.button('Rimuovi punto dell’alzata',key='clear_net_' + aid):
                         st.session_state[editing_net_key] = None
                         st.rerun()
-                if st.button('Salva correzione', key='correct_save_' + aid):
-                    edited_attack=st.session_state.get(attack_edit_key,{}) if new_skill=='Attacco' else {}
-                    if edited_attack and not(edited_attack.get('start') and edited_attack.get('end')):
-                        st.warning('Completa partenza e arrivo oppure rimuovi la traiettoria prima di salvare.')
-                        st.stop()
-                    a['attack_path']=copy.deepcopy(edited_attack) if edited_attack else None
-                    a['reception_point']=st.session_state.get(reception_edit_key) if new_skill=='Ricezione' else None
-                    a['set_point'] = st.session_state.get(editing_net_key) if new_skill == 'Palleggio' else None
+                with correction_area:
+                    if st.button('Salva correzione', key='correct_save_' + aid):
+                        edited_attack=st.session_state.get(attack_edit_key,{}) if new_skill=='Attacco' else {}
+                        if edited_attack and not(edited_attack.get('start') and edited_attack.get('end')):
+                            st.warning('Completa partenza e arrivo oppure rimuovi la traiettoria prima di salvare.')
+                            st.stop()
+                        a['attack_path']=copy.deepcopy(edited_attack) if edited_attack else None
+                        a['reception_point']=st.session_state.get(reception_edit_key) if new_skill=='Ricezione' else None
+                        a['set_point'] = st.session_state.get(editing_net_key) if new_skill == 'Palleggio' else None
 
-                    if corrected_body != a.get('body_zone'):
-                        a['body_point'] = None
-                    a['body_zone'] = corrected_body
-                    side = point_side(new_skill, new_outcome)
-                    if side and (m['sets'][int(new_set)-1][side] >= 100 or (side == 'us' and any(v is None for v in court_for(m, int(new_set)).values()))):
-                        st.warning('Verifica punteggio e formazione del set prima di attribuire il punto.')
-                        st.stop()
-                    old_set = a['set']
-                    latest_in_set = next((q['id'] for q in reversed(actions) if q['set'] == old_set), None) == aid
-                    same_effect = (old_set == int(new_set) and point_side(a['skill'], a['outcome']) == side)
-                    if a.get('live_version') == 2 and not same_effect:
-                        before = a.get('service_before', False) if old_set == int(new_set) else service_for(m, int(new_set))
-                        revert_live_event(m, a, restore_service=latest_in_set)
-                        a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set))
-                        current_service = service_for(m, int(new_set))
-                        apply_live_event(m, a, before=before)
-                        if not latest_in_set:
-                            m['service'][str(int(new_set))] = current_service
-                    else:
-                        a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set))
-                    commit('Azione corretta. Le statistiche sono state ricalcolate.')
+                        if corrected_body != a.get('body_zone'):
+                            a['body_point'] = None
+                        a['body_zone'] = corrected_body
+                        side = point_side(new_skill, new_outcome)
+                        if side and (m['sets'][int(new_set)-1][side] >= 100 or (side == 'us' and any(v is None for v in court_for(m, int(new_set)).values()))):
+                            st.warning('Verifica punteggio e formazione del set prima di attribuire il punto.')
+                            st.stop()
+                        old_set = a['set']
+                        latest_in_set = next((q['id'] for q in reversed(actions) if q['set'] == old_set), None) == aid
+                        same_effect = (old_set == int(new_set) and point_side(a['skill'], a['outcome']) == side)
+                        if a.get('live_version') == 2 and not same_effect:
+                            before = a.get('service_before', False) if old_set == int(new_set) else service_for(m, int(new_set))
+                            revert_live_event(m, a, restore_service=latest_in_set)
+                            a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set))
+                            current_service = service_for(m, int(new_set))
+                            apply_live_event(m, a, before=before)
+                            if not latest_in_set:
+                                m['service'][str(int(new_set))] = current_service
+                        else:
+                            a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set))
+                        commit('Azione corretta. Le statistiche sono state ricalcolate.')
                 confirm = st.checkbox('Confermo di voler eliminare questa azione', key='dela_' + aid)
                 if st.button('Elimina azione', disabled=not confirm, key='delab_' + aid):
                     latest_in_set = next((q['id'] for q in reversed(actions) if q['set'] == a['set']), None) == aid
