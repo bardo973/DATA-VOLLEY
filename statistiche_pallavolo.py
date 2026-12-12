@@ -65,6 +65,9 @@ def validate_data(data):
             if not isinstance(s, dict) or type(s.get('played')) is not bool or any(type(s.get(k)) is not int or not 0 <= s[k] <= 100 for k in ('us', 'them')):
                 raise ValueError('Un punteggio nel backup non è valido.')
     for match in data['matches']:
+        service = match.get('service', {})
+        if not isinstance(service, dict) or any(k not in {'1', '2', '3', '4', '5'} or type(v) is not bool for k, v in service.items()):
+            raise ValueError('Lo stato del servizio nel backup non è valido.')
         courts = match.get('courts', {})
         if not isinstance(courts, dict):
             raise ValueError('Le formazioni nel backup non sono valide.')
@@ -124,10 +127,12 @@ def statistics(actions):
         'Ricezioni positive': c['Ricezione', 'Positiva (2)'], 'Errori ricezione': c['Ricezione', 'Errore (0)'],
         'Ricezione positiva %': percent(c['Ricezione', 'Perfetta (3)'] + c['Ricezione', 'Positiva (2)'], receive),
         'Ricezione perfetta %': percent(c['Ricezione', 'Perfetta (3)'], receive),
+        'Efficienza ricezione %': percent(c['Ricezione', 'Perfetta (3)'] - c['Ricezione', 'Errore (0)'], receive),
+        'Efficienza battuta %': percent(ace - c['Battuta', 'Errore'], serve),
         'Attacchi': attack, 'Punti attacco': kills, 'Errori attacco': attack_errors, 'Attacchi murati': blocked,
         'Attacco vincente %': percent(kills, attack), 'Efficienza attacco %': percent(kills - attack_errors - blocked, attack),
         'Azioni muro': block, 'Muri punto': blocks, 'Tocchi utili muro': c['Muro', 'Tocco utile'],
-        'Errori muro': c['Muro', 'Errore'], 'Difese': defense, 'Difese positive': c['Difesa', 'Positiva'],
+        'Errori muro': c['Muro', 'Errore'], 'Efficienza muro %': percent(blocks - c['Muro', 'Errore'], block), 'Difese': defense, 'Difese positive': c['Difesa', 'Positiva'],
         'Difesa positiva %': percent(c['Difesa', 'Positiva'], defense),
     }
 
@@ -168,11 +173,50 @@ def is_winner(skill, outcome):
     return (skill, outcome) in {('Battuta', 'Ace'), ('Attacco', 'Punto'), ('Muro', 'Punto'), ('Altro', 'Punto squadra')}
 
 
-def adjust_live_point(match, set_no, delta):
-    score = match['sets'][set_no - 1]
-    score['us'] = max(0, score['us'] + delta)
-    score['played'] = False
-    rotate_court(court_for(match, set_no), delta)
+def service_for(match, set_no):
+    return match.setdefault('service', {}).setdefault(str(set_no), False)
+
+
+def point_side(skill, outcome):
+    if is_winner(skill, outcome):
+        return 'us'
+    if (skill, outcome) in {('Battuta', 'Errore'), ('Ricezione', 'Errore (0)'),
+                           ('Attacco', 'Errore'), ('Attacco', 'Murato'),
+                           ('Muro', 'Errore'), ('Altro', 'Errore squadra')}:
+        return 'them'
+    return None
+
+
+def apply_live_event(match, action, before=None):
+    set_no = action['set']
+    serving = service_for(match, set_no) if before is None else before
+    # Un ace / errore di battuta presuppone che stessimo servendo.
+    if action['skill'] == 'Battuta':
+        serving = True
+    side = point_side(action['skill'], action['outcome'])
+    rotated = side == 'us' and not serving
+    action.update(live_win=side == 'us', point_side=side, rotated=rotated,
+                  service_before=serving, live_version=2)
+    if side:
+        score = match['sets'][set_no - 1]
+        score[side] += 1
+        score['played'] = False
+        if rotated:
+            rotate_court(court_for(match, set_no), 1)
+        match.setdefault('service', {})[str(set_no)] = side == 'us'
+
+
+def revert_live_event(match, action, restore_service=True):
+    # Le azioni della prima versione non avevano metadati di servizio.
+    side = action.get('point_side', 'us' if action.get('live_win') else None)
+    if side:
+        score = match['sets'][action['set'] - 1]
+        score[side] = max(0, score[side] - 1)
+        score['played'] = False
+        if action.get('rotated', action.get('live_win', False)):
+            rotate_court(court_for(match, action['set']), -1)
+        if restore_service and 'service_before' in action:
+            match.setdefault('service', {})[str(action['set'])] = action['service_before']
 
 
 def main():
@@ -281,7 +325,7 @@ def main():
             match_date = st.date_input('Data partita', date.fromisoformat(m['date']))
             competition = st.text_input('Competizione / giornata', m['competition'])
             notes = st.text_area('Note della partita', m['notes'])
-            st.caption('Spunta “Concluso” solo quando il punteggio è definitivo. La rilevazione live aggiunge i nostri punti vincenti; qui puoi correggere il tabellone e inserire i punti avversari.')
+            st.caption('Spunta “Concluso” solo quando il punteggio è definitivo. La rilevazione live aggiorna punti nostri ed errori punto; qui puoi completare o correggere il tabellone.')
             sets = []
             for i, s in enumerate(m['sets'], 1):
                 c1, c2, c3 = st.columns(3)
@@ -323,7 +367,14 @@ def main():
         m = matches[mid]
         court = court_for(m, set_no)
         active = [p for p in data['players'] if p['active']]
-        st.caption('Modalità richiesta: rotazione ANTIORARIA a ogni punto vinto. Non è la rotazione regolamentare al cambio del servizio.')
+        serving = service_for(m, set_no)
+        service_label = 'Noi in battuta' if serving else 'Noi in ricezione'
+        st.info('Servizio attuale: ' + service_label)
+        service_choice = st.radio('Chi serve prima della prossima azione?', ['Noi in ricezione', 'Noi in battuta'], index=1 if serving else 0, horizontal=True, key='service_choice_' + mid + str(set_no) + str(serving))
+        if (service_choice == 'Noi in battuta') != serving:
+            m['service'][str(set_no)] = service_choice == 'Noi in battuta'
+            commit('Stato del servizio aggiornato, senza ruotare.')
+        st.caption('Se siamo già in battuta, il punto vinto NON ruota. Se siamo in ricezione, il punto vinto ruota antiorario e ci porta in battuta. Direzione antioraria mantenuta come richiesto; quella regolamentare è oraria.')
         st.markdown("""<style>
         .st-key-court {background:#eaa76c;border:5px solid #fff;outline:2px solid #de7b35;border-radius:4px;padding:18px 12px 12px;}
         .st-key-court [data-testid="stButton"] {display:flex;justify-content:center;}
@@ -335,20 +386,28 @@ def main():
         </style>""", unsafe_allow_html=True)
 
         def record_action(pid, skill, outcome):
-            won = is_winner(skill, outcome)
-            if won:
-                if any(v is None for v in court.values()):
+            side = point_side(skill, outcome)
+            if side:
+                if side == 'us' and any(v is None for v in court.values()):
                     st.warning('Completa le sei posizioni prima di registrare un punto vinto.')
                     return
-                if m['sets'][set_no-1]['us'] >= 100:
+                if m['sets'][set_no-1][side] >= 100:
                     st.warning('Il punteggio ha raggiunto il limite consentito.')
                     return
-                adjust_live_point(m, set_no, 1)
-            data['actions'].append({'id': uid(), 'match_id': mid, 'set': int(set_no), 'player_id': pid,
-                                   'skill': skill, 'outcome': outcome,
-                                   'created': datetime.now().isoformat(timespec='seconds'), 'live_win': won})
+            action = {'id': uid(), 'match_id': mid, 'set': int(set_no), 'player_id': pid,
+                      'skill': skill, 'outcome': outcome,
+                      'created': datetime.now().isoformat(timespec='seconds')}
+            apply_live_event(m, action)
+            data['actions'].append(action)
             st.session_state.pop('court_dialog', None)
-            commit(f'{skill}: {outcome} registrato.' + (' Punto aggiunto e rotazione antioraria eseguita.' if won else ''))
+            message = f'{skill}: {outcome} registrato.'
+            if action['rotated']:
+                message += ' Punto nostro: rotazione antioraria e passaggio in battuta.'
+            elif side == 'us':
+                message += ' Punto nostro: restiamo in battuta, senza rotazione.'
+            elif side == 'them':
+                message += ' Punto avversario: siamo in ricezione, senza rotazione.'
+            commit(message)
 
         @st.dialog('Registra il fondamentale')
         def action_window(pid):
@@ -371,7 +430,7 @@ def main():
                 if st.button('← Torna ai fondamentali'):
                     st.session_state['court_dialog']['skill'] = None
                     st.rerun(scope='fragment')
-            st.caption('Ace, attacco punto e muro punto aggiungono un punto e fanno ruotare le sei giocatrici. Gli altri esiti non fanno ruotare.')
+            st.caption('I punti nostri ruotano solo se eravamo in ricezione. Gli errori punto assegnano un punto avversario e ci portano in ricezione. Le difese negative non assegnano automaticamente un punto.')
 
         field, bench = st.columns([3, 2])
         with field:
@@ -392,9 +451,11 @@ def main():
                     if row[0] == '4':
                         st.markdown('<div style="border-top:2px solid white;margin:18px 0"></div>', unsafe_allow_html=True)
             st.caption('Vista dalla nostra metà campo. Percorso antiorario: 4 → 5 → 6 → 1 → 2 → 3 → 4.')
-            if st.button('Punto vinto non attribuito → ruota', key='unassigned_win_' + mid, use_container_width=True):
+            if st.button('Punto nostro non attribuito', key='unassigned_win_' + mid, use_container_width=True):
                 record_action(None, 'Altro', 'Punto squadra')
-            st.caption('Usa questo pulsante solo se il punto non è già stato registrato come ace, attacco punto o muro punto.')
+            if st.button('Punto avversario non attribuito', key='unassigned_loss_' + mid, use_container_width=True):
+                record_action(None, 'Altro', 'Errore squadra')
+            st.caption('Non duplicare punti già registrati tramite un fondamentale. Il punto avversario non attribuito è contato come errore squadra generico.')
             with st.expander('Correzione manuale della posizione e del punteggio'):
                 st.caption('La rotazione manuale non registra punti né statistiche.')
                 left, right = st.columns(2)
@@ -444,18 +505,18 @@ def main():
         c1.metric('Azioni nel set', len(set_actions))
         c2.metric('Punti rilevati nel set', stats['Punti rilevati'])
         c3.metric('Errori / murati nel set', stats['Errori / attacchi murati'])
-        st.caption('I punti vincenti registrati da questa schermata aggiornano i nostri punti e ruotano la formazione. Aggiorna i punti avversari nel tabellone. Le difese negative non assegnano automaticamente punti avversari.')
+        st.caption('Il tabellone si aggiorna per punti nostri ed errori punto. Rotazione solo sul punto nostro da ricezione. Gli altri esiti non aggiornano il tabellone.')
         if actions:
             last = actions[-1]
             who = players[last['player_id']]['name'] if last['player_id'] else 'Squadra'
             st.info(f"Ultima azione della partita · set {last['set']} · {who} · {last['skill']} · {last['outcome']}")
             confirm = st.checkbox('Confermo di voler annullare l’ultima azione della partita', key='undo_' + last['id'])
             if st.button('Annulla ultima azione', disabled=not confirm, key='undob_' + last['id']):
-                if last.get('live_win'):
-                    adjust_live_point(m, last['set'], -1)
+                revert_live_event(m, last)
                 data['actions'] = [a for a in data['actions'] if a['id'] != last['id']]
                 commit('Ultima azione annullata.')
         with st.expander('Registro azioni: modifica o elimina'):
+            st.caption('Correggere vecchi punti compensa punteggio e rotazione, ma non ricostruisce i rally o le sostituzioni successivi. Verifica formazione e servizio dopo modifiche storiche.')
             visible = [a for a in actions if a['set'] == set_no]
             if not visible:
                 st.info('Nessuna azione in questo set.')
@@ -480,21 +541,28 @@ def main():
                     new_pid = st.selectbox('Giocatrice corretta', all_pids, index=all_pids.index(a['player_id']) if a['player_id'] in all_pids else 0, format_func=lambda x: label_player(players[x]), key='correct_player_' + aid)
                 new_set = st.number_input('Set corretto', 1, 5, a['set'], key='correct_set_' + aid)
                 if st.button('Salva correzione', key='correct_save_' + aid):
-                    old_win = a.get('live_win', False)
-                    new_win = is_winner(new_skill, new_outcome) if 'live_win' in a else False
-                    if new_win and (any(v is None for v in court_for(m, int(new_set)).values()) or m['sets'][int(new_set)-1]['us'] >= 100):
-                        st.warning('Per attribuire il punto completa la formazione del set e verifica il punteggio.')
+                    side = point_side(new_skill, new_outcome)
+                    if side and (m['sets'][int(new_set)-1][side] >= 100 or (side == 'us' and any(v is None for v in court_for(m, int(new_set)).values()))):
+                        st.warning('Verifica punteggio e formazione del set prima di attribuire il punto.')
                         st.stop()
-                    if old_win and (not new_win or a['set'] != int(new_set)):
-                        adjust_live_point(m, a['set'], -1)
-                    if new_win and (not old_win or a['set'] != int(new_set)):
-                        adjust_live_point(m, int(new_set), 1)
-                    a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set), live_win=new_win)
+                    old_set = a['set']
+                    latest_in_set = next((q['id'] for q in reversed(actions) if q['set'] == old_set), None) == aid
+                    same_effect = (old_set == int(new_set) and point_side(a['skill'], a['outcome']) == side)
+                    if a.get('live_version') == 2 and not same_effect:
+                        before = a.get('service_before', False) if old_set == int(new_set) else service_for(m, int(new_set))
+                        revert_live_event(m, a, restore_service=latest_in_set)
+                        a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set))
+                        current_service = service_for(m, int(new_set))
+                        apply_live_event(m, a, before=before)
+                        if not latest_in_set:
+                            m['service'][str(int(new_set))] = current_service
+                    else:
+                        a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set))
                     commit('Azione corretta. Le statistiche sono state ricalcolate.')
                 confirm = st.checkbox('Confermo di voler eliminare questa azione', key='dela_' + aid)
                 if st.button('Elimina azione', disabled=not confirm, key='delab_' + aid):
-                    if a.get('live_win'):
-                        adjust_live_point(m, a['set'], -1)
+                    latest_in_set = next((q['id'] for q in reversed(actions) if q['set'] == a['set']), None) == aid
+                    revert_live_event(m, a, restore_service=latest_in_set)
                     data['actions'] = [q for q in data['actions'] if q['id'] != aid]
                     commit('Azione eliminata.')
 
@@ -517,7 +585,7 @@ def main():
             pa = [a for a in actions if a['player_id'] == p['id']]
             rows.append({'Giocatrice': p['name'], 'Maglia': p['number'], 'Ruolo': p['role'], **statistics(pa)})
         if rows:
-            summary_keys = ['Giocatrice', 'Maglia', 'Ruolo', 'Azioni', 'Punti rilevati', 'Ace', 'Punti attacco', 'Muri punto', 'Ricezione positiva %', 'Efficienza attacco %', 'Errori / attacchi murati']
+            summary_keys = ['Giocatrice', 'Maglia', 'Ruolo', 'Azioni', 'Punti rilevati', 'Ace', 'Punti attacco', 'Muri punto', 'Ricezione positiva %', 'Efficienza ricezione %', 'Efficienza battuta %', 'Efficienza muro %', 'Efficienza attacco %', 'Errori / attacchi murati']
             st.subheader('Riepilogo individuale')
             st.dataframe(pd.DataFrame(rows)[summary_keys], hide_index=True, use_container_width=True)
             st.download_button('Esporta statistiche individuali CSV', csv_bytes(rows), 'statistiche_giocatrici.csv', 'text/csv')
@@ -549,6 +617,10 @@ def main():
             st.markdown('''- **Ace %** = ace / battute × 100.
 - **Ricezione positiva %** = (perfette + positive) / ricezioni × 100.
 - **Ricezione perfetta %** = perfette / ricezioni × 100.
+- **Efficienza ricezione %** = (ricezioni perfette − errori di ricezione) / tutte le ricezioni × 100. Le positive e negative sono incluse nel totale ma non nel numeratore.
+- **Efficienza battuta %** = (ace − errori di battuta) / tutte le battute × 100.
+- **Efficienza muro %** = (muri punto − errori muro) / tutte le azioni muro rilevate × 100, compresi i tocchi utili. Non misura i tentativi di muro non registrati.
+- Queste sono le definizioni adottate nell’app; le convenzioni possono variare tra sistemi di rilevazione. Le efficienze possono essere negative.
 - **Attacco vincente %** = punti in attacco / attacchi × 100.
 - **Efficienza attacco %** = (punti − errori − attacchi murati) / attacchi × 100. Può essere negativa.
 - **Difesa positiva %** = difese positive / difese × 100.
