@@ -71,7 +71,7 @@ def body_image(selected=None):
 
 
 
-RECEPTION_MARKERS = {'Ace subito': ('#d82525', 'ring'), 'Palla in campo': ('#ffffff', 'dot'), 'Perfetta': ('#1676df', 'dot')}
+RECEPTION_MARKERS = {'Ace subito': ('#d82525', 'dot'), 'Palla in campo': ('#ffffff', 'dot'), 'Perfetta': ('#1676df', 'dot')}
 
 
 def reception_category(action):
@@ -133,12 +133,8 @@ def reception_map(actions):
             radius = 16
             color, style = RECEPTION_MARKERS[category]
             bounds = (cx-radius,cy-radius,cx+radius,cy+radius)
-            if style == 'ring':
-                draw.ellipse(bounds, fill='#edf8f5', outline=color, width=5)
-                ink = '#aa1818'
-            else:
-                draw.ellipse(bounds, fill=color, outline='#073e39' if color=='#ffffff' else color, width=2)
-                ink = '#073e39' if color=='#ffffff' else '#ffffff'
+            draw.ellipse(bounds, fill=color, outline='#073e39' if color=='#ffffff' else color, width=2)
+            ink = '#073e39' if color=='#ffffff' else '#ffffff'
             # I numeri indicano la quantità nella zona, non il numero di maglia.
             if count > 1:
                 text = str(count) if count < 100 else '99+'
@@ -147,8 +143,8 @@ def reception_map(actions):
     draw.text((24,1115), 'Ricezioni per zona · numero = palloni rilevati', font=title_font, fill='#073e39')
     for i,(category,(color,style)) in enumerate(RECEPTION_MARKERS.items()):
         cy=1163+i*40
-        draw.ellipse((26,cy-13,52,cy+13), fill='#edf8f5' if style=='ring' else color,
-                     outline=color if style=='ring' else '#073e39', width=4 if style=='ring' else 1)
+        draw.ellipse((26,cy-13,52,cy+13), fill=color,
+                     outline='#073e39' if color=='#ffffff' else color, width=1)
         draw.text((66,cy),category,font=font,fill='#073e39',anchor='lm')
     buffer = io.BytesIO()
     canvas.save(buffer,'PNG')
@@ -1050,7 +1046,7 @@ def main():
             st.dataframe(pd.DataFrame(rows)[summary_keys], hide_index=True, use_container_width=True)
             st.download_button('Esporta statistiche individuali CSV', csv_bytes(rows), 'statistiche_giocatrici.csv', 'text/csv')
         st.subheader('Mappe delle ricezioni · giocatrice per giocatrice')
-        st.caption('Cerchio rosso: ace subito / ricezione errore (0). Pallino bianco: ricezione positiva (2) o negativa (1), palla in campo. Pallino blu: ricezione perfetta (3). Gli ace realizzati in battuta non sono inclusi.')
+        st.caption('Pallino rosso pieno: ace subito / ricezione errore (0). Pallino bianco: ricezione positiva (2) o negativa (1), palla in campo. Pallino blu: ricezione perfetta (3). Gli ace realizzati in battuta non sono inclusi.')
         st.caption('I simboli sono raggruppati per zona del corpo: il numero indica quanti palloni, non il numero di maglia. Categorie diverse nella stessa zona sono disposte vicine, lungo la parte del corpo. Le ricezioni senza zona non sono posizionate sulla sagoma.')
         map_default = [pid for pid in players if any(a['player_id'] == pid and a['skill']=='Ricezione' for a in actions)]
         map_selection = st.multiselect('Giocatrici da mostrare nelle mappe', list(players), default=map_default,
