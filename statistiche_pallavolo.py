@@ -467,6 +467,25 @@ def statistics(actions):
     }
 
 
+def band_efficiency_rows(data, match_id, set_no=None):
+    actions = [a for a in data['actions'] if a['match_id'] == match_id
+               and (set_no is None or a['set'] == set_no)]
+    rows = []
+    for player in data['players']:
+        if player['role'] != 'Banda':
+            continue
+        pa = [a for a in actions if a.get('player_id') == player['id']]
+        if not player.get('active', True) and not pa:
+            continue
+        stats = statistics(pa)
+        rows.append({'Giocatrice': player['name'], 'Maglia': player['number'],
+                     'Ricezioni': stats['Ricezioni'],
+                     'Efficienza ricezione %': stats['Efficienza ricezione %'],
+                     'Attacchi': stats['Attacchi'],
+                     'Efficienza attacco %': stats['Efficienza attacco %']})
+    return rows
+
+
 def fundamental_rows(actions, roster, skill, by_player=False, by_set=False, set_numbers=None):
     """Riepiloghi indipendenti per fondamentale; non modifica i dati salvati."""
     relevant = [a for a in actions if a['skill'] == skill]
@@ -758,13 +777,15 @@ def main():
         st.error('Non riesco a leggere il file dati. Per sicurezza non lo sovrascrivo. Controlla il file oppure recupera una copia di backup prima di riavviare.')
         st.stop()
 
-    def commit(message='Dati salvati.'):
+    def commit(message='Dati salvati.', point_popup=None):
         try:
             save_data(data)
         except Exception:
             st.error('Salvataggio non riuscito. Controlla di avere il permesso di scrivere nella cartella dell’app. I dati precedenti restano sul disco.')
             st.stop()
         st.session_state['flash'] = message
+        if point_popup is not None:
+            st.session_state['band_point_popup'] = point_popup
         st.rerun()
 
     def label_player(p):
@@ -970,7 +991,10 @@ def main():
                 message += ' Punto nostro: restiamo in battuta, senza rotazione.'
             elif side == 'them':
                 message += ' Punto avversario: siamo in ricezione, senza rotazione.'
-            commit(message)
+            popup = {'match_id': mid, 'set': int(set_no), 'action_id': action['id'],
+                     'side': side, 'score_us': m['sets'][set_no-1]['us'],
+                     'score_them': m['sets'][set_no-1]['them']} if side else None
+            commit(message, point_popup=popup)
 
         @st.dialog('Registra il fondamentale')
         def action_window(pid):
@@ -1462,6 +1486,30 @@ def main():
                     revert_live_event(m, a, restore_service=latest_in_set)
                     data['actions'] = [q for q in data['actions'] if q['id'] != aid]
                     commit('Azione eliminata.')
+
+        pending_point = st.session_state.pop('band_point_popup', None)
+        if pending_point and not clicked_pid and pending_point['match_id'] in matches:
+            @st.dialog('Efficienza delle bande dopo il punto', width='large')
+            def show_band_point(payload):
+                current_match = matches[payload['match_id']]
+                point_label = 'Punto nostro' if payload['side'] == 'us' else 'Punto avversario'
+                st.markdown('**' + point_label + ' · Set ' + str(payload['set']) +
+                            ' · Noi ' + str(payload['score_us']) + ' – ' + str(payload['score_them']) + '**')
+                if st.button('Continua la rilevazione', key='close_band_point_' + payload['action_id'], type='primary', use_container_width=True):
+                    st.rerun()
+                st.caption('Bande: giocatrici con ruolo Banda nella rosa. Valori aggiornati includendo il punto appena salvato.')
+                for title, number in [('Set attuale', payload['set']), ('Totale partita', None)]:
+                    st.markdown('**' + title + '**')
+                    band_rows = band_efficiency_rows(data, payload['match_id'], number)
+                    if band_rows:
+                        frame = pd.DataFrame(band_rows)
+                        for indicator in ['Efficienza ricezione %', 'Efficienza attacco %']:
+                            frame[indicator] = frame[indicator].map(lambda value: '—' if pd.isna(value) else f'{value:.1f}%')
+                        st.dataframe(frame, hide_index=True, use_container_width=True)
+                    else:
+                        st.info('Nessuna banda presente nella rosa: assegna il ruolo Banda alle giocatrici interessate.')
+                st.caption('Ricezione = (perfette − errori) / ricezioni × 100. Attacco = (punti − errori − murati) / attacchi × 100. Senza tentativi: —. Le efficienze possono essere negative.')
+            show_band_point(pending_point)
 
     elif page in ('Panoramica', 'Analisi e confronti'):
         st.header('Panoramica della squadra' if page == 'Panoramica' else 'Analisi e confronti')
