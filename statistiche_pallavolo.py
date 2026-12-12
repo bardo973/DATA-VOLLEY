@@ -342,15 +342,34 @@ def main():
     .stApp a {color:#073e39;text-decoration:underline;}
     .stApp h1,.stApp h2,.stApp h3,.stApp h4 {
         position:relative;isolation:isolate;display:inline-block;
-        padding:.35em .8em .4em .55em;margin-top:.3em;margin-bottom:.35em;
+        padding:.5em .9em .55em .65em;margin-top:.55em;margin-bottom:.55em;
         color:#ffe45c!important;line-height:1.3;max-width:100%;overflow-wrap:anywhere;
         text-shadow:0 1px 1px #651017;
     }
     .stApp h1::before,.stApp h2::before,.stApp h3::before,.stApp h4::before {
-        content:"";position:absolute;inset:0;z-index:-1;background:#b51628;
-        clip-path:polygon(0 19%,3% 11%,8% 14%,12% 6%,19% 10%,25% 4%,33% 9%,40% 3%,49% 8%,57% 4%,66% 9%,74% 3%,82% 10%,91% 6%,98% 17%,96% 31%,100% 42%,97% 56%,100% 71%,96% 83%,88% 87%,80% 94%,71% 89%,62% 97%,53% 92%,43% 98%,35% 92%,25% 96%,17% 88%,9% 93%,2% 82%,4% 66%,0 52%,3% 36%);
+        content:"";position:absolute;inset:4% 0;z-index:-1;background:#b51628;
+        transform:skewY(-3deg);transform-origin:center;
+        box-shadow:inset 0 5px 0 rgba(110,12,25,.22),inset 0 -7px 0 rgba(255,79,65,.2);
+        clip-path:polygon(0 25%,5% 9%,9% 23%,14% 2%,20% 18%,27% 1%,34% 14%,40% 0,48% 16%,55% 4%,64% 18%,71% 0,80% 14%,89% 2%,96% 20%,93% 37%,100% 43%,95% 57%,100% 71%,93% 83%,87% 73%,79% 98%,72% 82%,63% 100%,56% 83%,46% 98%,38% 81%,30% 100%,22% 85%,14% 97%,9% 80%,1% 88%,5% 65%,0 51%,6% 39%);
     }
     .stApp h1 *,.stApp h2 *,.stApp h3 *,.stApp h4 * {color:#ffe45c!important;}
+    /* Pulsante del menu in alto: trasparente in tutti gli stati. */
+    [data-testid="stHeader"] {background:transparent!important;}
+    [data-testid="stSidebarCollapsedControl"],
+    [data-testid="stSidebarCollapsedControl"] button,
+    [data-testid="stSidebarCollapseButton"],
+    [data-testid="stSidebarCollapseButton"] button,
+    [data-testid="collapsedControl"],
+    [data-testid="collapsedControl"] button,
+    [data-testid="stExpandSidebarButton"],
+    [data-testid="stExpandSidebarButton"]:hover,
+    [data-testid="stSidebarCollapsedControl"] button:hover,
+    [data-testid="stSidebarCollapseButton"] button:hover {
+        background:transparent!important;border-color:transparent!important;
+        box-shadow:none!important;color:#073e39!important;
+    }
+    .stApp [data-testid="stToolbar"] button {background:transparent!important;box-shadow:none!important;}
+
     </style>""", unsafe_allow_html=True)
 
     try:
@@ -536,7 +555,7 @@ def main():
             commit('Stato del servizio aggiornato, senza ruotare.')
         st.caption('Se siamo già in battuta, il punto vinto NON ruota. Se siamo in ricezione, il punto vinto ruota antiorario e ci porta in battuta. Direzione antioraria mantenuta come richiesto; quella regolamentare è oraria.')
         st.markdown("""<style>
-        .st-key-court {background:#179a8a;border:5px solid #fff;outline:2px solid #087f74;border-radius:4px;padding:18px 12px 12px;}
+        .st-key-court {background:repeating-linear-gradient(90deg,rgba(166,120,65,.05) 0,rgba(166,120,65,.05) 2px,transparent 2px,transparent 38px),#e4ca9d;border:5px solid #fff;outline:10px solid #c72586;border-radius:4px;padding:18px 12px 12px;}
         .st-key-court [data-testid="stButton"] {display:flex;justify-content:center;}
         .st-key-court [data-testid="stButton"] button {border-radius:50%;width:76px;height:76px;min-height:76px;background:#f5502f;color:white;border:4px solid white;box-shadow:0 2px 5px #0c6e65;}
         .st-key-court [class*="st-key-libero_"] button {background:#79dbff !important;color:#102c46 !important;}
@@ -684,8 +703,8 @@ def main():
                 zones = ['4', '3', '2', '5', '6', '1']
                 groups = [{'header': 'Zona ' + z, 'items': [tokens[court[z]]] if court[z] else []} for z in zones]
                 groups.append({'header': 'Panchina', 'items': [tokens[p['id']] for p in allowed if p['id'] not in court.values()]})
-                styles = """.sortable-component {display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(150px,1.4fr);gap:8px;background:#179a8a;padding:15px;border:3px solid white;}
-                .sortable-container {margin:0!important;padding:8px;border:2px solid white;min-height:125px;}
+                styles = """.sortable-component {display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(150px,1.4fr);gap:8px;background:#c72586;padding:15px;border:3px solid white;}
+                .sortable-container {margin:0!important;padding:8px;border:2px solid white;min-height:125px;background:#e4ca9d;}
                 .sortable-container:nth-child(4){grid-row:2;grid-column:1;}
                 .sortable-container:nth-child(5){grid-row:2;grid-column:2;}
                 .sortable-container:nth-child(6){grid-row:2;grid-column:3;}
