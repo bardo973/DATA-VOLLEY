@@ -70,6 +70,9 @@ def validate_data(data):
     settings = data.get('settings', {})
     if not isinstance(settings, dict):
         raise ValueError('Impostazioni non valide.')
+    for option in ('background_transparency', 'panel_opacity'):
+        if option in settings and (type(settings[option]) is not int or not 0 <= settings[option] <= 100):
+            raise ValueError('La trasparenza dello sfondo non è valida.')
     image = settings.get('background', '')
     if not isinstance(image, str) or len(image) > 15000000:
         raise ValueError('Immagine di sfondo non valida.')
@@ -360,6 +363,9 @@ def main():
 
     settings = data.setdefault('settings', {})
     background = settings.get('background')
+    background_transparency = settings.get('background_transparency', 15)
+    panel_opacity = max(65, settings.get('panel_opacity', 80))
+    st.markdown('<style>[data-testid="stMainBlockContainer"]{background:rgba(255,255,255,' + str(panel_opacity / 100) + ');}</style>', unsafe_allow_html=True)
     if background:
         raw = base64.b64decode(background)
         static_dir = APP_DIR / 'static'
@@ -369,7 +375,8 @@ def main():
             background_file.write_bytes(raw)
         if st.get_option('server.enableStaticServing'):
             digest = hashlib.sha256(raw).hexdigest()[:12]
-            st.markdown('<style>.stApp{background:linear-gradient(rgba(255,255,255,.35),rgba(255,255,255,.35)),url("app/static/background.jpg?v=' + digest + '") center/cover fixed;}</style>', unsafe_allow_html=True)
+            alpha = background_transparency / 100
+            st.markdown('<style>.stApp{background:linear-gradient(rgba(255,255,255,' + str(alpha) + '),rgba(255,255,255,' + str(alpha) + ')),url("app/static/background.jpg?v=' + digest + '") center/cover fixed;}</style>', unsafe_allow_html=True)
         else:
             st.sidebar.warning('Per mostrare lo sfondo aggiungi la configurazione inclusa e riavvia l’app.')
     players = {p['id']: p for p in data['players']}
@@ -852,7 +859,17 @@ def main():
             else:
                 st.warning('Inserisci il nome della squadra.')
         st.subheader('Immagine di sfondo')
-        st.caption('Carica JPG, PNG o WEBP. L’immagine viene ridimensionata e inclusa nei backup; pannelli chiari e testi scuri mantengono leggibili i controlli.')
+        st.caption('Carica JPG, PNG o WEBP. L’immagine e le regolazioni vengono salvate e incluse nei backup.')
+        st.subheader('Regola trasparenza e leggibilità')
+        transparency = st.slider('Trasparenza dello sfondo (%)', 0, 100, background_transparency,
+                                 help='0%: foto pienamente visibile. 100%: foto nascosta da un velo bianco.', key='background_transparency_control')
+        panels = st.slider('Opacità dei pannelli chiari (%)', 65, 100, panel_opacity,
+                           help='Valori bassi: la foto si vede di più anche dietro i contenuti. 100%: pannelli completamente bianchi.', key='panel_opacity_control')
+        if transparency != background_transparency or panels != panel_opacity:
+            settings['background_transparency'] = int(transparency)
+            settings['panel_opacity'] = int(panels)
+            commit('Trasparenza aggiornata e salvata.')
+        st.caption('Le regolazioni si applicano automaticamente quando rilasci il cursore. Per una foto più evidente diminuisci entrambe le percentuali. I pannelli restano almeno al 65% per aiutare la lettura.')
         image_upload = st.file_uploader('Scegli lo sfondo', type=['jpg', 'jpeg', 'png', 'webp'], key='background_upload')
         if image_upload and st.button('Applica immagine di sfondo'):
             try:
