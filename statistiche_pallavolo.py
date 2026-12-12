@@ -64,6 +64,16 @@ def validate_data(data):
         for s in m['sets']:
             if not isinstance(s, dict) or type(s.get('played')) is not bool or any(type(s.get(k)) is not int or not 0 <= s[k] <= 100 for k in ('us', 'them')):
                 raise ValueError('Un punteggio nel backup non è valido.')
+    for match in data['matches']:
+        courts = match.get('courts', {})
+        if not isinstance(courts, dict):
+            raise ValueError('Le formazioni nel backup non sono valide.')
+        for set_key, court in courts.items():
+            if set_key not in {'1', '2', '3', '4', '5'} or not isinstance(court, dict) or set(court) != {str(i) for i in range(1, 7)}:
+                raise ValueError('Una formazione nel backup non è valida.')
+            used = [pid for pid in court.values() if pid is not None]
+            if any(pid not in pids for pid in used) or len(used) != len(set(used)):
+                raise ValueError('La formazione contiene giocatrici duplicate o mancanti.')
     for a in data['actions']:
         if a.get('match_id') not in mids or (a.get('player_id') is not None and a['player_id'] not in pids):
             raise ValueError('Un’azione fa riferimento a una partita o giocatrice mancante.')
@@ -139,6 +149,32 @@ def match_result(match):
     return f'{ours}–{theirs}' if finished else 'Non inserito'
 
 
+# Posizioni viste dalla nostra metà campo: rete in alto.
+# Il percorso seguente è antiorario: 4 → 5 → 6 → 1 → 2 → 3 → 4.
+CCW = ['4', '5', '6', '1', '2', '3']
+
+
+def court_for(match, set_no):
+    return match.setdefault('courts', {}).setdefault(str(set_no), {str(i): None for i in range(1, 7)})
+
+
+def rotate_court(court, direction=1):
+    old = dict(court)
+    for i, position in enumerate(CCW):
+        court[CCW[(i + direction) % 6]] = old[position]
+
+
+def is_winner(skill, outcome):
+    return (skill, outcome) in {('Battuta', 'Ace'), ('Attacco', 'Punto'), ('Muro', 'Punto'), ('Altro', 'Punto squadra')}
+
+
+def adjust_live_point(match, set_no, delta):
+    score = match['sets'][set_no - 1]
+    score['us'] = max(0, score['us'] + delta)
+    score['played'] = False
+    rotate_court(court_for(match, set_no), delta)
+
+
 def main():
     import streamlit as st
     import pandas as pd
@@ -211,7 +247,7 @@ def main():
                     p.update(name=name.strip(), number=int(number), role=role, active=active)
                     commit('Scheda aggiornata; lo storico delle azioni è conservato.')
             st.caption('Archivia una giocatrice togliendo la spunta “attiva”: resta nei confronti e nello storico.')
-            used = any(a['player_id'] == pid for a in data['actions'])
+            used = any(a['player_id'] == pid for a in data['actions']) or any(pid in c.values() for m in data['matches'] for c in m.get('courts', {}).values())
             with st.expander('Eliminazione definitiva'):
                 if used:
                     st.info('Questa giocatrice ha azioni registrate: per conservarne lo storico puoi archiviarla, non eliminarla.')
@@ -245,7 +281,7 @@ def main():
             match_date = st.date_input('Data partita', date.fromisoformat(m['date']))
             competition = st.text_input('Competizione / giornata', m['competition'])
             notes = st.text_area('Note della partita', m['notes'])
-            st.caption('Spunta “Concluso” solo quando il punteggio è definitivo. I punteggi sono inseriti manualmente e non ricavati dalle azioni.')
+            st.caption('Spunta “Concluso” solo quando il punteggio è definitivo. La rilevazione live aggiunge i nostri punti vincenti; qui puoi correggere il tabellone e inserire i punti avversari.')
             sets = []
             for i, s in enumerate(m['sets'], 1):
                 c1, c2, c3 = st.columns(3)
@@ -284,22 +320,123 @@ def main():
             return
         mid = st.selectbox('Partita', [m['id'] for m in sorted_matches], format_func=lambda x: label_match(matches[x]), key='live_match')
         set_no = st.radio('Set dell’azione', range(1, 6), horizontal=True, key='live_set_' + mid)
+        m = matches[mid]
+        court = court_for(m, set_no)
         active = [p for p in data['players'] if p['active']]
-        skill = st.radio('Fondamentale', list(OUTCOMES), horizontal=True, key='live_skill_' + mid)
-        pid = None
-        if skill != 'Altro':
+        st.caption('Modalità richiesta: rotazione ANTIORARIA a ogni punto vinto. Non è la rotazione regolamentare al cambio del servizio.')
+        st.markdown("""<style>
+        .st-key-court {background:#eaa76c;border:5px solid #fff;outline:2px solid #de7b35;border-radius:4px;padding:18px 12px 12px;}
+        .st-key-court [data-testid="stButton"] {display:flex;justify-content:center;}
+        .st-key-court [data-testid="stButton"] button {border-radius:50%;width:76px;height:76px;min-height:76px;background:#153b65;color:white;border:4px solid white;box-shadow:0 2px 5px #875527;}
+        .st-key-court [data-testid="stButton"] button p {font-size:25px;font-weight:800;}
+        .st-key-court [data-testid="stButton"] button:hover {background:#286da4;color:white;border-color:#ffe068;}
+        .st-key-court [data-testid="stCaptionContainer"] {text-align:center;color:#202020;}
+        @media(max-width:600px){.st-key-court [data-testid="stButton"] button{width:56px;height:56px;min-height:56px;}}
+        </style>""", unsafe_allow_html=True)
+
+        def record_action(pid, skill, outcome):
+            won = is_winner(skill, outcome)
+            if won:
+                if any(v is None for v in court.values()):
+                    st.warning('Completa le sei posizioni prima di registrare un punto vinto.')
+                    return
+                if m['sets'][set_no-1]['us'] >= 100:
+                    st.warning('Il punteggio ha raggiunto il limite consentito.')
+                    return
+                adjust_live_point(m, set_no, 1)
+            data['actions'].append({'id': uid(), 'match_id': mid, 'set': int(set_no), 'player_id': pid,
+                                   'skill': skill, 'outcome': outcome,
+                                   'created': datetime.now().isoformat(timespec='seconds'), 'live_win': won})
+            st.session_state.pop('court_dialog', None)
+            commit(f'{skill}: {outcome} registrato.' + (' Punto aggiunto e rotazione antioraria eseguita.' if won else ''))
+
+        @st.dialog('Registra il fondamentale')
+        def action_window(pid):
+            st.subheader(label_player(players[pid]))
+            state = st.session_state.get('court_dialog', {})
+            selected_skill = state.get('skill')
+            if selected_skill is None:
+                st.write('1. Scegli il fondamentale')
+                columns = st.columns(2)
+                for i, fundamental in enumerate(k for k in OUTCOMES if k != 'Altro'):
+                    if columns[i % 2].button(fundamental, key='dialog_skill_' + fundamental, use_container_width=True):
+                        st.session_state['court_dialog'] = {'player': pid, 'skill': fundamental, 'match': mid, 'set': set_no}
+                        st.rerun(scope='fragment')
+            else:
+                st.write('2. Scegli l’esito · ' + selected_skill)
+                columns = st.columns(2)
+                for i, outcome in enumerate(OUTCOMES[selected_skill]):
+                    if columns[i % 2].button(outcome, key='dialog_result_' + selected_skill + outcome, use_container_width=True, type='primary'):
+                        record_action(pid, selected_skill, outcome)
+                if st.button('← Torna ai fondamentali'):
+                    st.session_state['court_dialog']['skill'] = None
+                    st.rerun(scope='fragment')
+            st.caption('Ace, attacco punto e muro punto aggiungono un punto e fanno ruotare le sei giocatrici. Gli altri esiti non fanno ruotare.')
+
+        field, bench = st.columns([3, 2])
+        with field:
+            current_score = m['sets'][set_no-1]
+            st.subheader(f"Set {set_no} · Noi {current_score['us']} – {current_score['them']} Avversaria")
+            clicked_pid = None
+            with st.container(key='court'):
+                st.markdown('<div style="border-bottom:6px double #fff;text-align:center;font-weight:bold;color:#142c43;padding-bottom:8px;margin-bottom:14px">RETE · AVVERSARIA</div>', unsafe_allow_html=True)
+                for row in [('4', '3', '2'), ('5', '6', '1')]:
+                    columns = st.columns(3)
+                    for column, position in zip(columns, row):
+                        with column:
+                            pid = court[position]
+                            circle_text = str(players[pid]['number']) if pid else '+'
+                            if st.button(circle_text, key=f'circle_{mid}_{set_no}_{position}', help=f"Zona {position}: " + (players[pid]['name'] if pid else 'Posizione vuota'), disabled=pid is None):
+                                clicked_pid = pid
+                            st.caption('Zona ' + position + (' · ' + players[pid]['name'] if pid else ' · libera'))
+                    if row[0] == '4':
+                        st.markdown('<div style="border-top:2px solid white;margin:18px 0"></div>', unsafe_allow_html=True)
+            st.caption('Vista dalla nostra metà campo. Percorso antiorario: 4 → 5 → 6 → 1 → 2 → 3 → 4.')
+            if st.button('Punto vinto non attribuito → ruota', key='unassigned_win_' + mid, use_container_width=True):
+                record_action(None, 'Altro', 'Punto squadra')
+            st.caption('Usa questo pulsante solo se il punto non è già stato registrato come ace, attacco punto o muro punto.')
+            with st.expander('Correzione manuale della posizione e del punteggio'):
+                st.caption('La rotazione manuale non registra punti né statistiche.')
+                left, right = st.columns(2)
+                if left.button('↶ Ruota antiorario', key='manual_ccw_' + mid):
+                    rotate_court(court, 1)
+                    commit('Formazione ruotata senza registrare punti.')
+                if right.button('↷ Ruota orario', key='manual_cw_' + mid):
+                    rotate_court(court, -1)
+                    commit('Formazione ruotata senza registrare punti.')
+                with st.form('live_score_' + mid + str(set_no)):
+                    us = st.number_input('Punti noi', 0, 100, current_score['us'])
+                    them = st.number_input('Punti avversaria', 0, 100, current_score['them'])
+                    if st.form_submit_button('Correggi tabellone senza ruotare'):
+                        current_score.update(us=int(us), them=int(them), played=False)
+                        commit('Tabellone aggiornato; formazione invariata.')
+        with bench:
+            st.subheader('Giocatrici da inserire')
+            position = st.selectbox('Posizione da occupare / sostituire', ['4', '3', '2', '5', '6', '1'], format_func=lambda x: 'Zona ' + x, key='insert_position_' + mid + str(set_no))
+            st.caption('Scegli la zona, poi premi “Inserisci” accanto alla giocatrice. Se la zona è occupata, la giocatrice precedente torna in panchina.')
+            for p in active:
+                assigned = next((pos for pos, value in court.items() if value == p['id']), None)
+                st.write(label_player(p))
+                if assigned:
+                    st.caption('In campo · zona ' + assigned)
+                elif st.button('Inserisci #' + str(p['number']), key=f"insert_{mid}_{set_no}_{p['id']}", use_container_width=True):
+                    court[position] = p['id']
+                    commit('Giocatrice inserita in zona ' + position + '.')
             if not active:
-                st.info('Aggiungi almeno una giocatrice attiva nella sezione Rosa.')
-                return
-            pid = st.selectbox('Giocatrice', [p['id'] for p in active], format_func=lambda x: label_player(players[x]), key='live_player_' + mid)
-        else:
-            st.caption('Usa “Altro” solo per punti o errori non già attribuiti a un fondamentale, per evitare doppioni.')
-        st.subheader('Tocca l’esito per registrare l’azione')
-        cols = st.columns(2)
-        for i, outcome in enumerate(OUTCOMES[skill]):
-            if cols[i % 2].button(outcome, key=f'add_{mid}_{skill}_{outcome}', use_container_width=True, type='primary'):
-                data['actions'].append({'id': uid(), 'match_id': mid, 'set': int(set_no), 'player_id': pid, 'skill': skill, 'outcome': outcome, 'created': datetime.now().isoformat(timespec='seconds')})
-                commit(f'{skill}: {outcome} registrato.')
+                st.info('Aggiungi le giocatrici nella sezione Rosa.')
+            if court[position] and st.button('Libera la zona selezionata', key='clear_position_' + mid):
+                court[position] = None
+                commit('Zona liberata; storico delle azioni conservato.')
+            if set_no > 1 and st.button('Copia formazione dal set precedente', key='copy_court_' + mid):
+                previous = court_for(m, set_no - 1)
+                if any(court.values()):
+                    st.warning('Libera le zone del set attuale prima di copiarne la formazione.')
+                else:
+                    m['courts'][str(set_no)] = dict(previous)
+                    commit('Formazione del set precedente copiata.')
+        if clicked_pid:
+            st.session_state['court_dialog'] = {'player': clicked_pid, 'skill': None, 'match': mid, 'set': set_no}
+            action_window(clicked_pid)
         actions = [a for a in data['actions'] if a['match_id'] == mid]
         set_actions = [a for a in actions if a['set'] == set_no]
         stats = statistics(set_actions)
@@ -307,13 +444,15 @@ def main():
         c1.metric('Azioni nel set', len(set_actions))
         c2.metric('Punti rilevati nel set', stats['Punti rilevati'])
         c3.metric('Errori / murati nel set', stats['Errori / attacchi murati'])
-        st.caption('Le azioni non aggiornano il tabellone: inserisci i punteggi nella sezione Partite. La difesa negativa non è automaticamente conteggiata come punto perso.')
+        st.caption('I punti vincenti registrati da questa schermata aggiornano i nostri punti e ruotano la formazione. Aggiorna i punti avversari nel tabellone. Le difese negative non assegnano automaticamente punti avversari.')
         if actions:
             last = actions[-1]
             who = players[last['player_id']]['name'] if last['player_id'] else 'Squadra'
             st.info(f"Ultima azione della partita · set {last['set']} · {who} · {last['skill']} · {last['outcome']}")
             confirm = st.checkbox('Confermo di voler annullare l’ultima azione della partita', key='undo_' + last['id'])
             if st.button('Annulla ultima azione', disabled=not confirm, key='undob_' + last['id']):
+                if last.get('live_win'):
+                    adjust_live_point(m, last['set'], -1)
                 data['actions'] = [a for a in data['actions'] if a['id'] != last['id']]
                 commit('Ultima azione annullata.')
         with st.expander('Registro azioni: modifica o elimina'):
@@ -341,10 +480,21 @@ def main():
                     new_pid = st.selectbox('Giocatrice corretta', all_pids, index=all_pids.index(a['player_id']) if a['player_id'] in all_pids else 0, format_func=lambda x: label_player(players[x]), key='correct_player_' + aid)
                 new_set = st.number_input('Set corretto', 1, 5, a['set'], key='correct_set_' + aid)
                 if st.button('Salva correzione', key='correct_save_' + aid):
-                    a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set))
+                    old_win = a.get('live_win', False)
+                    new_win = is_winner(new_skill, new_outcome) if 'live_win' in a else False
+                    if new_win and (any(v is None for v in court_for(m, int(new_set)).values()) or m['sets'][int(new_set)-1]['us'] >= 100):
+                        st.warning('Per attribuire il punto completa la formazione del set e verifica il punteggio.')
+                        st.stop()
+                    if old_win and (not new_win or a['set'] != int(new_set)):
+                        adjust_live_point(m, a['set'], -1)
+                    if new_win and (not old_win or a['set'] != int(new_set)):
+                        adjust_live_point(m, int(new_set), 1)
+                    a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set), live_win=new_win)
                     commit('Azione corretta. Le statistiche sono state ricalcolate.')
                 confirm = st.checkbox('Confermo di voler eliminare questa azione', key='dela_' + aid)
                 if st.button('Elimina azione', disabled=not confirm, key='delab_' + aid):
+                    if a.get('live_win'):
+                        adjust_live_point(m, a['set'], -1)
                     data['actions'] = [q for q in data['actions'] if q['id'] != aid]
                     commit('Azione eliminata.')
 
