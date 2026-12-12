@@ -29,6 +29,64 @@ OUTCOMES = {
 }
 
 
+# Sagoma frontale: destra anatomica = lato sinistro dell’immagine.
+BODY_SHAPES = [
+    ('Testa / viso', 'ellipse', (148, 20, 212, 84)),
+    ('Collo', 'polygon', [(166,80),(194,80),(198,105),(162,105)]),
+    ('Spalla destra', 'polygon', [(160,100),(126,105),(112,138),(144,146),(161,132)]),
+    ('Spalla sinistra', 'polygon', [(200,100),(234,105),(248,138),(216,146),(199,132)]),
+    ('Braccio destro', 'polygon', [(112,138),(144,146),(128,197),(98,187)]),
+    ('Braccio sinistro', 'polygon', [(248,138),(216,146),(232,197),(262,187)]),
+    ('Avambraccio destro', 'polygon', [(98,187),(128,197),(109,256),(81,247)]),
+    ('Avambraccio sinistro', 'polygon', [(262,187),(232,197),(251,256),(279,247)]),
+    ('Mano destra', 'ellipse', (70,244,110,287)),
+    ('Mano sinistra', 'ellipse', (250,244,290,287)),
+    ('Torace', 'polygon', [(161,100),(199,100),(216,146),(206,191),(154,191),(144,146)]),
+    ('Addome', 'polygon', [(154,191),(206,191),(213,253),(147,253)]),
+    ('Bacino', 'polygon', [(147,253),(213,253),(220,291),(195,307),(180,286),(165,307),(140,291)]),
+    ('Coscia destra', 'polygon', [(140,291),(165,307),(177,348),(164,394),(132,391)]),
+    ('Coscia sinistra', 'polygon', [(220,291),(195,307),(183,348),(196,394),(228,391)]),
+    ('Ginocchio destro', 'ellipse', (132,384,165,418)),
+    ('Ginocchio sinistro', 'ellipse', (195,384,228,418)),
+    ('Gamba destra', 'polygon', [(132,414),(164,414),(158,498),(132,498),(126,448)]),
+    ('Gamba sinistra', 'polygon', [(196,414),(228,414),(234,448),(228,498),(202,498)]),
+    ('Piede destro', 'polygon', [(132,495),(158,495),(158,530),(112,530),(115,512)]),
+    ('Piede sinistro', 'polygon', [(202,495),(228,495),(245,512),(248,530),(202,530)]),
+]
+BODY_ZONES = [zone for zone, _, _ in BODY_SHAPES]
+
+
+def body_image(selected=None):
+    from PIL import Image, ImageDraw
+    image = Image.new('RGB', (360, 550), '#edf8f5')
+    draw = ImageDraw.Draw(image)
+    for zone, kind, points in BODY_SHAPES:
+        color = '#ffba47' if zone == selected else ('#71bcb1' if zone in ('Torace', 'Addome', 'Bacino') else '#3e9e94')
+        if kind == 'ellipse':
+            draw.ellipse(points, fill=color, outline='#073e39', width=2)
+        else:
+            draw.polygon(points, fill=color, outline='#073e39', width=2)
+    return image
+
+
+def body_zone_at(x, y, width=360, height=550):
+    from PIL import Image, ImageDraw
+    if not width or not height:
+        return None
+    px, py = int(x * 360 / width), int(y * 550 / height)
+    if not 0 <= px < 360 or not 0 <= py < 550:
+        return None
+    mask = Image.new('L', (360,550), 0)
+    draw = ImageDraw.Draw(mask)
+    for number, (_, kind, points) in enumerate(BODY_SHAPES, 1):
+        if kind == 'ellipse':
+            draw.ellipse(points, fill=number)
+        else:
+            draw.polygon(points, fill=number)
+    value = mask.getpixel((px,py))
+    return BODY_ZONES[value-1] if value else None
+
+
 def uid():
     return uuid.uuid4().hex
 
@@ -119,6 +177,11 @@ def validate_data(data):
             raise ValueError('Un’azione contiene valori non validi.')
         if (a['skill'] == 'Altro') != (a.get('player_id') is None):
             raise ValueError('L’attribuzione di un’azione non è valida.')
+        if a.get('body_zone') is not None and a.get('body_zone') not in BODY_ZONES:
+            raise ValueError('Una zona del corpo non è valida.')
+        point = a.get('body_point')
+        if point is not None and (not isinstance(point, dict) or any(type(point.get(k)) not in (int, float) or not 0 <= point[k] <= 1 for k in ('x', 'y'))):
+            raise ValueError('Un punto sulla sagoma non è valido.')
         if not isinstance(a.get('created'), str):
             raise ValueError('Data di registrazione mancante.')
     return data
@@ -577,7 +640,7 @@ def main():
         @media(max-width:600px){.st-key-court [data-testid="stButton"] button{width:56px;height:56px;min-height:56px;}}
         </style>""", unsafe_allow_html=True)
 
-        def record_action(pid, skill, outcome):
+        def record_action(pid, skill, outcome, body_zone=None, body_point=None):
             side = point_side(skill, outcome)
             if side:
                 if side == 'us' and any(v is None for v in court.values()):
@@ -588,11 +651,12 @@ def main():
                     return
             action = {'id': uid(), 'match_id': mid, 'set': int(set_no), 'player_id': pid,
                       'skill': skill, 'outcome': outcome,
-                      'created': datetime.now().isoformat(timespec='seconds')}
+                      'created': datetime.now().isoformat(timespec='seconds'),
+                      'body_zone': body_zone, 'body_point': body_point}
             apply_live_event(m, action)
             data['actions'].append(action)
             st.session_state.pop('court_dialog', None)
-            message = f'{skill}: {outcome} registrato.'
+            message = f'{skill}: {outcome} registrato.' + (' Zona corpo: ' + body_zone + '.' if body_zone else '')
             if action['rotated']:
                 message += ' Punto nostro: rotazione antioraria e passaggio in battuta.'
             elif side == 'us':
@@ -613,14 +677,58 @@ def main():
                     if columns[i % 2].button(fundamental, key='dialog_skill_' + fundamental, use_container_width=True):
                         st.session_state['court_dialog'] = {'player': pid, 'skill': fundamental, 'match': mid, 'set': set_no}
                         st.rerun(scope='fragment')
-            else:
+            elif state.get('outcome') is None:
                 st.write('2. Scegli l’esito · ' + selected_skill)
                 columns = st.columns(2)
                 for i, outcome in enumerate(OUTCOMES[selected_skill]):
                     if columns[i % 2].button(outcome, key='dialog_result_' + selected_skill + outcome, use_container_width=True, type='primary'):
-                        record_action(pid, selected_skill, outcome)
+                        state.update(outcome=outcome, body_zone=None, body_point=None, body_nonce=uid(), body_event=None)
+                        st.session_state['court_dialog'] = state
+                        st.rerun(scope='fragment')
                 if st.button('← Torna ai fondamentali'):
-                    st.session_state['court_dialog']['skill'] = None
+                    state.update(skill=None, outcome=None)
+                    st.rerun(scope='fragment')
+            else:
+                st.write('3. Dove è arrivata la palla?')
+                st.caption(selected_skill + ' · ' + state['outcome'])
+                st.caption('Sagoma frontale della persona colpita. Destra e sinistra sono anatomiche, non quelle di chi guarda. Puoi omettere la zona se non pertinente.')
+                try:
+                    from streamlit_image_coordinates import streamlit_image_coordinates
+                except ImportError:
+                    st.image(body_image(state.get('body_zone')), width=280)
+                    st.info('Per cliccare sulla sagoma aggiorna requirements.txt. Puoi intanto scegliere la zona dal menu.')
+                else:
+                    clicked = streamlit_image_coordinates(body_image(state.get('body_zone')), width=280,
+                                                          key='body_click_' + mid + str(set_no) + pid + state['body_nonce'],
+                                                          cursor='crosshair')
+                    if clicked and isinstance(clicked, dict):
+                        event = clicked.get('unix_time', str(clicked))
+                        if state.get('body_event') != event:
+                            state['body_event'] = event
+                            zone = body_zone_at(clicked.get('x', -1), clicked.get('y', -1), clicked.get('width', 280), clicked.get('height', 550 * 280 / 360))
+                            state['body_zone'] = zone
+                            state['body_point'] = {'x': clicked['x'] / clicked.get('width', 280), 'y': clicked['y'] / clicked.get('height', 550 * 280 / 360)} if zone else None
+                            st.session_state['court_dialog'] = state
+                            st.rerun(scope='fragment')
+                zone_options = [None] + BODY_ZONES
+                selected_zone = st.selectbox('Zona del corpo (puoi correggerla anche qui)', zone_options,
+                    index=zone_options.index(state.get('body_zone')),
+                    format_func=lambda z: 'Non indicata / non pertinente' if z is None else z,
+                    key='body_zone_menu_' + pid + state['body_nonce'] + str(state.get('body_zone')))
+                if selected_zone != state.get('body_zone'):
+                    state.update(body_zone=selected_zone, body_point=None)
+                    st.rerun(scope='fragment')
+                if state.get('body_zone'):
+                    st.success('Zona selezionata: ' + state['body_zone'])
+                else:
+                    st.caption('Clicca sulla sagoma oppure salva senza indicare una zona.')
+                left, right = st.columns(2)
+                if left.button('Salva azione e zona', key='save_body_action', type='primary', use_container_width=True):
+                    record_action(pid, selected_skill, state['outcome'], state.get('body_zone'), state.get('body_point'))
+                if right.button('Salva senza zona', key='save_without_body', use_container_width=True):
+                    record_action(pid, selected_skill, state['outcome'])
+                if st.button('← Cambia esito'):
+                    state.update(outcome=None, body_zone=None, body_point=None)
                     st.rerun(scope='fragment')
             st.caption('I punti nostri ruotano solo se eravamo in ricezione. Gli errori punto assegnano un punto avversario e ci portano in ricezione. Le difese negative non assegnano automaticamente un punto.')
 
@@ -781,7 +889,7 @@ def main():
             if not visible:
                 st.info('Nessuna azione in questo set.')
             else:
-                rows = [{'Ora': a['created'][11:19], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': a['outcome']} for a in reversed(visible)]
+                rows = [{'Ora': a['created'][11:19], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': a['outcome'], 'Zona corpo': a.get('body_zone') or 'Non indicata'} for a in reversed(visible)]
                 st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
                 aids = {a['id']: a for a in visible}
                 def action_label(x):
@@ -800,7 +908,13 @@ def main():
                     all_pids = list(players)
                     new_pid = st.selectbox('Giocatrice corretta', all_pids, index=all_pids.index(a['player_id']) if a['player_id'] in all_pids else 0, format_func=lambda x: label_player(players[x]), key='correct_player_' + aid)
                 new_set = st.number_input('Set corretto', 1, 5, a['set'], key='correct_set_' + aid)
+                body_options = [None] + BODY_ZONES
+                corrected_body = st.selectbox('Zona del corpo corretta', body_options, index=body_options.index(a.get('body_zone')),
+                    format_func=lambda z: z or 'Non indicata / non pertinente', key='correct_body_' + aid)
                 if st.button('Salva correzione', key='correct_save_' + aid):
+                    if corrected_body != a.get('body_zone'):
+                        a['body_point'] = None
+                    a['body_zone'] = corrected_body
                     side = point_side(new_skill, new_outcome)
                     if side and (m['sets'][int(new_set)-1][side] >= 100 or (side == 'us' and any(v is None for v in court_for(m, int(new_set)).values()))):
                         st.warning('Verifica punteggio e formazione del set prima di attribuire il punto.')
@@ -849,6 +963,21 @@ def main():
             st.subheader('Riepilogo individuale')
             st.dataframe(pd.DataFrame(rows)[summary_keys], hide_index=True, use_container_width=True)
             st.download_button('Esporta statistiche individuali CSV', csv_bytes(rows), 'statistiche_giocatrici.csv', 'text/csv')
+        with st.expander('Riepilogo delle zone del corpo'):
+            st.caption('Zone riferite alla persona colpita dalla palla, non necessariamente alla giocatrice che esegue il fondamentale. Il riepilogo rispetta i filtri di partite e set.')
+            body_players = [None] + list(players)
+            body_player = st.selectbox('Filtra per giocatrice che ha eseguito l’azione', body_players,
+                                      format_func=lambda x: 'Tutte le giocatrici' if x is None else label_player(players[x]), key='body_summary_player_' + page)
+            body_skills = st.multiselect('Filtra fondamentali per le zone corpo', list(OUTCOMES), key='body_summary_skills_' + page)
+            body_actions = [a for a in actions if (body_player is None or a['player_id'] == body_player) and (not body_skills or a['skill'] in body_skills)]
+            counts = Counter(a['body_zone'] for a in body_actions if a.get('body_zone'))
+            if counts:
+                body_rows = [{'Zona del corpo': zone, 'Azioni': count} for zone, count in counts.most_common()]
+                st.dataframe(pd.DataFrame(body_rows), hide_index=True, use_container_width=True)
+                st.download_button('Esporta riepilogo zone corpo CSV', csv_bytes(body_rows), 'zone_corpo.csv', 'text/csv')
+            else:
+                st.info('Nessuna zona del corpo registrata nei filtri selezionati.')
+            st.caption('Azioni senza zona indicata: ' + str(sum(not a.get('body_zone') for a in body_actions)))
         st.subheader('Statistiche di squadra')
         st.dataframe(pd.DataFrame([{'Indicatore': k, 'Valore': v if v is not None else '—'} for k, v in totals.items()]).astype(str), hide_index=True, use_container_width=True)
         st.download_button('Esporta statistiche squadra CSV', csv_bytes([totals]), 'statistiche_squadra.csv', 'text/csv')
@@ -870,7 +999,7 @@ def main():
                     aa = [a for a in actions if a['match_id'] == m['id'] and (trend_player is None or a['player_id'] == trend_player)]
                     trend.append({'Partita': label_match(m) + ' · ' + m['id'][:6], trend_metric: statistics(aa)[trend_metric]})
                 st.line_chart(pd.DataFrame(trend).set_index('Partita'))
-            raw = [{'Data partita': matches[a['match_id']]['date'], 'Avversaria': matches[a['match_id']]['opponent'], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': a['outcome'], 'Registrata': a['created']} for a in actions]
+            raw = [{'Data partita': matches[a['match_id']]['date'], 'Avversaria': matches[a['match_id']]['opponent'], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': a['outcome'], 'Zona corpo': a.get('body_zone') or 'Non indicata', 'Punto corpo X': (a.get('body_point') or {}).get('x', ''), 'Punto corpo Y': (a.get('body_point') or {}).get('y', ''), 'Registrata': a['created']} for a in actions]
             if raw:
                 st.download_button('Esporta registro azioni CSV', csv_bytes(raw), 'registro_azioni.csv', 'text/csv')
         with st.expander('Come si leggono le statistiche'):
