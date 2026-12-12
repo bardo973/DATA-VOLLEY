@@ -3,6 +3,9 @@ Avvio: python -m streamlit run statistiche_pallavolo.py
 """
 from pathlib import Path
 from datetime import datetime, date
+import base64
+import copy
+import hashlib
 import csv
 import io
 import json
@@ -64,6 +67,22 @@ def validate_data(data):
         for s in m['sets']:
             if not isinstance(s, dict) or type(s.get('played')) is not bool or any(type(s.get(k)) is not int or not 0 <= s[k] <= 100 for k in ('us', 'them')):
                 raise ValueError('Un punteggio nel backup non è valido.')
+    settings = data.get('settings', {})
+    if not isinstance(settings, dict):
+        raise ValueError('Impostazioni non valide.')
+    image = settings.get('background', '')
+    if not isinstance(image, str) or len(image) > 15000000:
+        raise ValueError('Immagine di sfondo non valida.')
+    if image:
+        try:
+            raw_image = base64.b64decode(image, validate=True)
+            from PIL import Image
+            with Image.open(io.BytesIO(raw_image)) as im:
+                if im.format != 'JPEG' or im.width > 2000 or im.height > 2000:
+                    raise ValueError()
+                im.verify()
+        except Exception:
+            raise ValueError('Immagine di sfondo non valida.') from None
     for match in data['matches']:
         service = match.get('service', {})
         if not isinstance(service, dict) or any(k not in {'1', '2', '3', '4', '5'} or type(v) is not bool for k, v in service.items()):
@@ -77,6 +96,17 @@ def validate_data(data):
             used = [pid for pid in court.values() if pid is not None]
             if any(pid not in pids for pid in used) or len(used) != len(set(used)):
                 raise ValueError('La formazione contiene giocatrici duplicate o mancanti.')
+        links_by_set = match.get('libero_replacements', {})
+        if not isinstance(links_by_set, dict):
+            raise ValueError('Sostituzioni libero non valide.')
+        for set_key, links in links_by_set.items():
+            if set_key not in {'1', '2', '3', '4', '5'} or not isinstance(links, dict):
+                raise ValueError('Sostituzioni libero non valide.')
+            for lib, original in links.items():
+                ps = {p['id']: p for p in data['players']}
+                court = match.get('courts', {}).get(set_key, {})
+                if lib not in ps or original not in ps or ps[lib]['role'] != 'Libero' or ps[original]['role'] == 'Libero' or lib not in court.values() or original in court.values():
+                    raise ValueError('Collegamento tra libero e titolare non valido.')
     for a in data['actions']:
         if a.get('match_id') not in mids or (a.get('player_id') is not None and a['player_id'] not in pids):
             raise ValueError('Un’azione fa riferimento a una partita o giocatrice mancante.')
@@ -163,14 +193,64 @@ def court_for(match, set_no):
     return match.setdefault('courts', {}).setdefault(str(set_no), {str(i): None for i in range(1, 7)})
 
 
-def rotate_court(court, direction=1):
+def rotate_court(court, direction=1, replacements=None):
     old = dict(court)
     for i, position in enumerate(CCW):
         court[CCW[(i + direction) % 6]] = old[position]
+    if replacements is not None:
+        for position in ('2', '3', '4'):
+            pid = court[position]
+            if pid in replacements:
+                court[position] = replacements.pop(pid)
 
 
 def is_winner(skill, outcome):
     return (skill, outcome) in {('Battuta', 'Ace'), ('Attacco', 'Punto'), ('Muro', 'Punto'), ('Altro', 'Punto squadra')}
+
+
+
+def libero_links(match, set_no):
+    return match.setdefault('libero_replacements', {}).setdefault(str(set_no), {})
+
+
+def place_player(match, set_no, pid, position, players):
+    court = court_for(match, set_no)
+    links = libero_links(match, set_no)
+    is_libero = players[pid]['role'] == 'Libero'
+    current_position = next((z for z, value in court.items() if value == pid), None)
+    if current_position == position:
+        return
+    old = court[position]
+    if is_libero:
+        if position not in ('1', '5', '6'):
+            raise ValueError('Il libero può entrare solo in seconda linea: zone 1, 5 e 6.')
+        if current_position:
+            raise ValueError('Per spostare il libero, fallo prima uscire: deve restare associato alla giocatrice sostituita.')
+        if any(players[value]['role'] == 'Libero' for value in court.values() if value):
+            raise ValueError('Può esserci un solo libero in campo alla volta.')
+        if old is None:
+            raise ValueError('Inserisci prima la giocatrice titolare da sostituire in questa zona, poi il libero.')
+        links[pid] = old
+    else:
+        if pid in links.values() and (old not in links or links.get(old) != pid):
+            raise ValueError('Questa giocatrice è sostituita dal libero: può rientrare solo al suo posto.')
+        if old in links:
+            original = links[old]
+            if pid != original:
+                raise ValueError('Al posto del libero deve rientrare la giocatrice che aveva sostituito.')
+            links.pop(old)
+        if current_position:
+            if old and players[old]['role'] == 'Libero':
+                raise ValueError('Fai uscire il libero prima di scambiare le posizioni.')
+            court[current_position] = old
+    court[position] = pid
+
+
+def remove_player(match, set_no, position):
+    court = court_for(match, set_no)
+    links = libero_links(match, set_no)
+    old = court[position]
+    court[position] = links.pop(old) if old in links else None
 
 
 def service_for(match, set_no):
@@ -198,12 +278,16 @@ def apply_live_event(match, action, before=None):
     action.update(live_win=side == 'us', point_side=side, rotated=rotated,
                   service_before=serving, live_version=2)
     if side:
+        action['court_before'] = dict(court_for(match, set_no))
+        action['links_before'] = dict(libero_links(match, set_no))
         score = match['sets'][set_no - 1]
         score[side] += 1
         score['played'] = False
         if rotated:
-            rotate_court(court_for(match, set_no), 1)
+            rotate_court(court_for(match, set_no), 1, libero_links(match, set_no))
         match.setdefault('service', {})[str(set_no)] = side == 'us'
+        action['court_after'] = dict(court_for(match, set_no))
+        action['links_after'] = dict(libero_links(match, set_no))
 
 
 def revert_live_event(match, action, restore_service=True):
@@ -214,7 +298,15 @@ def revert_live_event(match, action, restore_service=True):
         score[side] = max(0, score[side] - 1)
         score['played'] = False
         if action.get('rotated', action.get('live_win', False)):
-            rotate_court(court_for(match, action['set']), -1)
+            if action.get('court_after') == court_for(match, action['set']) and action.get('links_after') == libero_links(match, action['set']):
+                current_court = court_for(match, action['set'])
+                current_court.clear()
+                current_court.update(action['court_before'])
+                current_links = libero_links(match, action['set'])
+                current_links.clear()
+                current_links.update(action['links_before'])
+            else:
+                rotate_court(court_for(match, action['set']), -1, libero_links(match, action['set']))
         if restore_service and 'service_before' in action:
             match.setdefault('service', {})[str(action['set'])] = action['service_before']
 
@@ -245,6 +337,20 @@ def main():
     def label_match(m):
         return f"{date.fromisoformat(m['date']).strftime('%d/%m/%Y')} · {m['opponent']}"
 
+    settings = data.setdefault('settings', {})
+    background = settings.get('background')
+    if background:
+        raw = base64.b64decode(background)
+        static_dir = APP_DIR / 'static'
+        static_dir.mkdir(exist_ok=True)
+        background_file = static_dir / 'background.jpg'
+        if not background_file.exists() or hashlib.sha256(background_file.read_bytes()).digest() != hashlib.sha256(raw).digest():
+            background_file.write_bytes(raw)
+        if st.get_option('server.enableStaticServing'):
+            digest = hashlib.sha256(raw).hexdigest()[:12]
+            st.markdown('<style>.stApp{background:linear-gradient(rgba(255,255,255,.85),rgba(255,255,255,.85)),url("app/static/background.jpg?v=' + digest + '") center/cover fixed;}</style>', unsafe_allow_html=True)
+        else:
+            st.sidebar.warning('Per mostrare lo sfondo aggiungi la configurazione inclusa e riavvia l’app.')
     players = {p['id']: p for p in data['players']}
     matches = {m['id']: m for m in data['matches']}
     sorted_matches = sorted(data['matches'], key=lambda m: m['date'], reverse=True)
@@ -288,10 +394,13 @@ def main():
                 elif active and any(q['id'] != pid and q['active'] and q['number'] == number for q in data['players']):
                     st.warning('Numero già assegnato a un’altra giocatrice attiva.')
                 else:
+                    if role != p['role'] and any(pid in c.values() for m in data['matches'] for c in m.get('courts', {}).values()):
+                        st.warning('Rimuovi la giocatrice dalle formazioni prima di cambiarne il ruolo.')
+                        st.stop()
                     p.update(name=name.strip(), number=int(number), role=role, active=active)
                     commit('Scheda aggiornata; lo storico delle azioni è conservato.')
             st.caption('Archivia una giocatrice togliendo la spunta “attiva”: resta nei confronti e nello storico.')
-            used = any(a['player_id'] == pid for a in data['actions']) or any(pid in c.values() for m in data['matches'] for c in m.get('courts', {}).values())
+            used = any(a['player_id'] == pid for a in data['actions']) or any(pid in c.values() for m in data['matches'] for c in m.get('courts', {}).values()) or any(pid in links.values() for m in data['matches'] for links in m.get('libero_replacements', {}).values())
             with st.expander('Eliminazione definitiva'):
                 if used:
                     st.info('Questa giocatrice ha azioni registrate: per conservarne lo storico puoi archiviarla, non eliminarla.')
@@ -367,6 +476,16 @@ def main():
         m = matches[mid]
         court = court_for(m, set_no)
         active = [p for p in data['players'] if p['active']]
+        links = libero_links(m, set_no)
+        # Migrazione: un libero già presente in prima linea viene tolto senza
+        # inventare la titolare, se la versione precedente non aveva il legame.
+        invalid_libero = False
+        for z in ('2', '3', '4'):
+            if court[z] and players[court[z]]['role'] == 'Libero':
+                remove_player(m, set_no, z)
+                invalid_libero = True
+        if invalid_libero:
+            commit('Libero rimosso dalla prima linea. Controlla e completa la formazione.')
         serving = service_for(m, set_no)
         service_label = 'Noi in battuta' if serving else 'Noi in ricezione'
         st.info('Servizio attuale: ' + service_label)
@@ -379,6 +498,9 @@ def main():
         .st-key-court {background:#eaa76c;border:5px solid #fff;outline:2px solid #de7b35;border-radius:4px;padding:18px 12px 12px;}
         .st-key-court [data-testid="stButton"] {display:flex;justify-content:center;}
         .st-key-court [data-testid="stButton"] button {border-radius:50%;width:76px;height:76px;min-height:76px;background:#153b65;color:white;border:4px solid white;box-shadow:0 2px 5px #875527;}
+        .st-key-court [class*="st-key-libero_"] button {background:#72cef4 !important;color:#102c46 !important;}
+        .st-key-bench_circle button {border-radius:50%;width:68px;height:68px;background:#153b65;color:white;border:3px solid white;}
+        .st-key-bench_circle [class*="st-key-libero_"] button {background:#72cef4 !important;color:#102c46 !important;}
         .st-key-court [data-testid="stButton"] button p {font-size:25px;font-weight:800;}
         .st-key-court [data-testid="stButton"] button:hover {background:#286da4;color:white;border-color:#ffe068;}
         .st-key-court [data-testid="stCaptionContainer"] {text-align:center;color:#202020;}
@@ -445,8 +567,9 @@ def main():
                         with column:
                             pid = court[position]
                             circle_text = str(players[pid]['number']) if pid else '+'
-                            if st.button(circle_text, key=f'circle_{mid}_{set_no}_{position}', help=f"Zona {position}: " + (players[pid]['name'] if pid else 'Posizione vuota'), disabled=pid is None):
-                                clicked_pid = pid
+                            with st.container(key=('libero_' if pid and players[pid]['role'] == 'Libero' else 'normal_') + mid + str(set_no) + position):
+                                if st.button(circle_text, key=f'circle_{mid}_{set_no}_{position}', help=f"Zona {position}: " + (players[pid]['name'] if pid else 'Posizione vuota'), disabled=pid is None):
+                                    clicked_pid = pid
                             st.caption('Zona ' + position + (' · ' + players[pid]['name'] if pid else ' · libera'))
                     if row[0] == '4':
                         st.markdown('<div style="border-top:2px solid white;margin:18px 0"></div>', unsafe_allow_html=True)
@@ -460,10 +583,10 @@ def main():
                 st.caption('La rotazione manuale non registra punti né statistiche.')
                 left, right = st.columns(2)
                 if left.button('↶ Ruota antiorario', key='manual_ccw_' + mid):
-                    rotate_court(court, 1)
+                    rotate_court(court, 1, links)
                     commit('Formazione ruotata senza registrare punti.')
                 if right.button('↷ Ruota orario', key='manual_cw_' + mid):
-                    rotate_court(court, -1)
+                    rotate_court(court, -1, links)
                     commit('Formazione ruotata senza registrare punti.')
                 with st.form('live_score_' + mid + str(set_no)):
                     us = st.number_input('Punti noi', 0, 100, current_score['us'])
@@ -475,26 +598,93 @@ def main():
             st.subheader('Giocatrici da inserire')
             position = st.selectbox('Posizione da occupare / sostituire', ['4', '3', '2', '5', '6', '1'], format_func=lambda x: 'Zona ' + x, key='insert_position_' + mid + str(set_no))
             st.caption('Scegli la zona, poi premi “Inserisci” accanto alla giocatrice. Se la zona è occupata, la giocatrice precedente torna in panchina.')
-            for p in active:
-                assigned = next((pos for pos, value in court.items() if value == p['id']), None)
-                st.write(label_player(p))
-                if assigned:
-                    st.caption('In campo · zona ' + assigned)
-                elif st.button('Inserisci #' + str(p['number']), key=f"insert_{mid}_{set_no}_{p['id']}", use_container_width=True):
-                    court[position] = p['id']
-                    commit('Giocatrice inserita in zona ' + position + '.')
+            with st.container(key='bench_circle'):
+                bench_players = [p for p in active if p['id'] not in court.values()]
+                columns = st.columns(3)
+                for i, p in enumerate(bench_players):
+                    with columns[i % 3]:
+                        with st.container(key=('libero_' if p['role'] == 'Libero' else 'normal_') + 'bench_' + p['id']):
+                            if st.button(str(p['number']), key=f"insert_{mid}_{set_no}_{p['id']}", help=label_player(p)):
+                                try:
+                                    place_player(m, set_no, p['id'], position, players)
+                                except ValueError as error:
+                                    st.warning(str(error))
+                                else:
+                                    commit('Giocatrice inserita in zona ' + position + '.')
+                        st.caption(p['name'] + (' · Libero' if p['role'] == 'Libero' else ''))
+                        if p['id'] in links.values():
+                            st.caption('Sostituita dal libero')
+            st.caption('Libero azzurro: solo zone 1, 5, 6. Inserisci prima la titolare da sostituire. Quando arriva in prima linea rientra automaticamente la titolare.')
             if not active:
                 st.info('Aggiungi le giocatrici nella sezione Rosa.')
             if court[position] and st.button('Libera la zona selezionata', key='clear_position_' + mid):
-                court[position] = None
-                commit('Zona liberata; storico delle azioni conservato.')
+                remove_player(m, set_no, position)
+                commit('Libero uscito con rientro titolare, oppure zona liberata.')
             if set_no > 1 and st.button('Copia formazione dal set precedente', key='copy_court_' + mid):
                 previous = court_for(m, set_no - 1)
                 if any(court.values()):
                     st.warning('Libera le zone del set attuale prima di copiarne la formazione.')
                 else:
                     m['courts'][str(set_no)] = dict(previous)
+                    m.setdefault('libero_replacements', {})[str(set_no)] = dict(libero_links(m, set_no - 1))
                     commit('Formazione del set precedente copiata.')
+        with st.expander('↔ Sostituzioni trascinando i cerchi', expanded=False):
+            st.caption('Trascina un cerchio dalla panchina alla zona desiderata. Puoi anche scambiare due giocatrici non libere in campo. I fondamentali si registrano cliccando sui cerchi del campo sopra.')
+            try:
+                from streamlit_sortables import sort_items
+            except ImportError:
+                st.warning('Per abilitare il trascinamento aggiorna le dipendenze con requirements.txt. Puoi intanto usare i cerchi laterali.')
+            else:
+                allowed = [p for p in data['players'] if p['active'] or p['id'] in court.values()]
+                tokens = {p['id']: str(p['number']) for p in allowed}
+                if len(set(tokens.values())) != len(tokens):
+                    tokens = {p['id']: str(p['number']) + ' · ' + p['id'][:4] for p in allowed}
+                reverse = {token: pid for pid, token in tokens.items()}
+                zones = ['4', '3', '2', '5', '6', '1']
+                groups = [{'header': 'Zona ' + z, 'items': [tokens[court[z]]] if court[z] else []} for z in zones]
+                groups.append({'header': 'Panchina', 'items': [tokens[p['id']] for p in allowed if p['id'] not in court.values()]})
+                styles = """.sortable-component {display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(150px,1.4fr);gap:8px;background:#eba76b;padding:15px;border:3px solid white;}
+                .sortable-container {margin:0!important;padding:8px;border:2px solid white;min-height:125px;}
+                .sortable-container:nth-child(4){grid-row:2;grid-column:1;}
+                .sortable-container:nth-child(5){grid-row:2;grid-column:2;}
+                .sortable-container:nth-child(6){grid-row:2;grid-column:3;}
+                .sortable-container:nth-child(7){grid-column:4;grid-row:1 / span 2;background:#f1f6fb;}
+                .sortable-container-body {min-height:80px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;}
+                .sortable-container-header {font-size:14px;font-weight:bold;text-align:center;}
+                .sortable-item,.sortable-item:hover{box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:62px;height:62px;border-radius:50%;background:#153b65;color:white;font-size:22px;font-weight:bold;border:3px solid white;cursor:grab;padding:4px;}
+                """
+                for lib in [p for p in allowed if p['role'] == 'Libero']:
+                    for idx, group in enumerate(groups, 1):
+                        for itemidx, token in enumerate(group['items'], 1):
+                            if token == tokens[lib['id']]:
+                                styles += f'.sortable-container:nth-child({idx}) .sortable-item:nth-child({itemidx})' + '{background:#72cef4!important;color:#102c46!important;}'
+                fingerprint = hashlib.sha256(json.dumps(groups, sort_keys=True).encode()).hexdigest()[:16]
+                dragged = sort_items(groups, multi_containers=True, custom_style=styles, key='drag_' + mid + str(set_no) + fingerprint + str(st.session_state.get('drag_revision', 0)))
+                if dragged != groups:
+                    try:
+                        if not isinstance(dragged, list) or len(dragged) != 7:
+                            raise ValueError('Spostamento non valido.')
+                        flat = [t for group in dragged for t in group['items']]
+                        if sorted(flat) != sorted(reverse):
+                            raise ValueError('Spostamento incompleto: riprova.')
+                        original_locations = {t: i for i, group in enumerate(groups) for t in group['items']}
+                        moved = [(reverse[t], i) for i, group in enumerate(dragged) for t in group['items'] if original_locations[t] != i]
+                        if len(moved) != 1:
+                            raise ValueError('Trascina una sola giocatrice alla volta.')
+                        pid, target = moved[0]
+                        if target == 6:
+                            source = next(z for z, value in court.items() if value == pid)
+                            remove_player(m, set_no, source)
+                        else:
+                            place_player(m, set_no, pid, zones[target], players)
+                    except (ValueError, KeyError, TypeError) as error:
+                        st.session_state['drag_revision'] = st.session_state.get('drag_revision', 0) + 1
+                        st.session_state['drag_warning'] = str(error)
+                        st.rerun()
+                    else:
+                        commit('Sostituzione tramite trascinamento salvata.')
+                if 'drag_warning' in st.session_state:
+                    st.warning(st.session_state.pop('drag_warning'))
         if clicked_pid:
             st.session_state['court_dialog'] = {'player': clicked_pid, 'skill': None, 'match': mid, 'set': set_no}
             action_window(clicked_pid)
@@ -640,6 +830,29 @@ def main():
                 commit('Nome squadra aggiornato.')
             else:
                 st.warning('Inserisci il nome della squadra.')
+        st.subheader('Immagine di sfondo')
+        st.caption('Carica JPG, PNG o WEBP. L’immagine viene ridimensionata e inclusa nei backup; un velo chiaro mantiene leggibili i testi.')
+        image_upload = st.file_uploader('Scegli lo sfondo', type=['jpg', 'jpeg', 'png', 'webp'], key='background_upload')
+        if image_upload and st.button('Applica immagine di sfondo'):
+            try:
+                if image_upload.size > 10 * 1024 * 1024:
+                    raise ValueError('L’immagine deve essere inferiore a 10 MB.')
+                from PIL import Image, ImageOps
+                with Image.open(io.BytesIO(image_upload.getvalue())) as im:
+                    im = ImageOps.exif_transpose(im).convert('RGB')
+                    im.thumbnail((2000, 2000))
+                    buffer = io.BytesIO()
+                    im.save(buffer, 'JPEG', quality=85)
+                settings['background'] = base64.b64encode(buffer.getvalue()).decode('ascii')
+            except Exception:
+                st.warning('Immagine non valida o troppo grande. Scegli un JPG, PNG o WEBP inferiore a 10 MB.')
+            else:
+                commit('Sfondo salvato.')
+        if background:
+            st.image(base64.b64decode(background), width=300)
+            if st.button('Rimuovi sfondo'):
+                settings.pop('background', None)
+                commit('Sfondo rimosso.')
         st.subheader('Scarica un backup completo')
         st.download_button('Scarica backup JSON', json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8'), f'volley_backup_{date.today().isoformat()}.json', 'application/json')
         st.info('Ogni modifica viene salvata automaticamente. Prima del salvataggio viene conservata anche una copia dello stato precedente. Scarica periodicamente un backup completo e conservalo altrove.')
