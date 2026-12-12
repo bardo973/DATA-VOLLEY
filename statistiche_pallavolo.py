@@ -316,6 +316,27 @@ def main():
     import pandas as pd
 
     st.set_page_config(page_title='Volley Statistiche', page_icon='🏐', layout='wide')
+    # Contrasto indipendente dal tema scelto nel browser.
+    st.markdown("""<style>
+    .stApp {color:#14283f;}
+    [data-testid="stMainBlockContainer"] {background:rgba(255,255,255,.93);border-radius:14px;padding-top:2rem;padding-bottom:2rem;}
+    [data-testid="stSidebar"], [data-testid="stSidebarContent"] {background:#f1f5fa;color:#14283f;}
+    [role="dialog"] {background:#ffffff;color:#14283f;}
+    .stApp h1,.stApp h2,.stApp h3,.stApp h4,
+    .stApp label,.stApp [data-testid="stWidgetLabel"],
+    .stApp [data-testid="stCaptionContainer"],
+    .stApp [data-testid="stMetricLabel"],.stApp [data-testid="stMetricValue"],
+    .stApp [data-testid="stMarkdownContainer"] {color:#14283f!important;}
+    .stApp button [data-testid="stMarkdownContainer"] {color:inherit!important;}
+    .stApp button {color:#14283f;background:#edf3fb;border-color:#a5b5c8;}
+    .stApp button[kind="primary"],.stApp [data-testid="stBaseButton-primary"] {color:white;background:#154b78;}
+    .stApp input,.stApp textarea {color:#14283f!important;background:#ffffff!important;caret-color:#14283f;}
+    .stApp [data-baseweb="select"]>div {background:#ffffff;color:#14283f;border-color:#a5b5c8;}
+    .stApp [data-baseweb="select"] input {background:transparent!important;}
+    .stApp [data-testid="stExpander"] details {background:rgba(255,255,255,.96);border-color:#b7c7d9;}
+    .stApp [data-testid="stAlert"] {color:#14283f;}
+    </style>""", unsafe_allow_html=True)
+
     try:
         data = load_data()
     except Exception:
@@ -348,7 +369,7 @@ def main():
             background_file.write_bytes(raw)
         if st.get_option('server.enableStaticServing'):
             digest = hashlib.sha256(raw).hexdigest()[:12]
-            st.markdown('<style>.stApp{background:linear-gradient(rgba(255,255,255,.85),rgba(255,255,255,.85)),url("app/static/background.jpg?v=' + digest + '") center/cover fixed;}</style>', unsafe_allow_html=True)
+            st.markdown('<style>.stApp{background:linear-gradient(rgba(255,255,255,.35),rgba(255,255,255,.35)),url("app/static/background.jpg?v=' + digest + '") center/cover fixed;}</style>', unsafe_allow_html=True)
         else:
             st.sidebar.warning('Per mostrare lo sfondo aggiungi la configurazione inclusa e riavvia l’app.')
     players = {p['id']: p for p in data['players']}
@@ -650,7 +671,7 @@ def main():
                 .sortable-container:nth-child(6){grid-row:2;grid-column:3;}
                 .sortable-container:nth-child(7){grid-column:4;grid-row:1 / span 2;background:#f1f6fb;}
                 .sortable-container-body {min-height:80px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;}
-                .sortable-container-header {font-size:14px;font-weight:bold;text-align:center;}
+                .sortable-container-header {color:#14283f;font-size:14px;font-weight:bold;text-align:center;}
                 .sortable-item,.sortable-item:hover{box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:62px;height:62px;border-radius:50%;background:#153b65;color:white;font-size:22px;font-weight:bold;border:3px solid white;cursor:grab;padding:4px;}
                 """
                 for lib in [p for p in allowed if p['role'] == 'Libero']:
@@ -831,7 +852,7 @@ def main():
             else:
                 st.warning('Inserisci il nome della squadra.')
         st.subheader('Immagine di sfondo')
-        st.caption('Carica JPG, PNG o WEBP. L’immagine viene ridimensionata e inclusa nei backup; un velo chiaro mantiene leggibili i testi.')
+        st.caption('Carica JPG, PNG o WEBP. L’immagine viene ridimensionata e inclusa nei backup; pannelli chiari e testi scuri mantengono leggibili i controlli.')
         image_upload = st.file_uploader('Scegli lo sfondo', type=['jpg', 'jpeg', 'png', 'webp'], key='background_upload')
         if image_upload and st.button('Applica immagine di sfondo'):
             try:
