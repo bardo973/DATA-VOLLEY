@@ -338,6 +338,26 @@ def main():
     .stApp [data-baseweb="select"] input {background:transparent!important;}
     .stApp [data-testid="stExpander"] details {background:rgba(255,255,255,.96);border-color:#b7c7d9;}
     .stApp [data-testid="stAlert"] {color:#14283f;}
+    /* Titoli: giallo e pennellata rossa, senza immagini o animazioni. */
+    .stApp h1,.stApp h2,.stApp h3,.stApp h4 {
+        position:relative;isolation:isolate;display:inline-block;
+        padding:.35em .8em .4em .55em;margin-top:.3em;margin-bottom:.35em;
+        color:#ffe45c!important;line-height:1.3;max-width:100%;
+        overflow-wrap:anywhere;text-shadow:0 1px 1px #651017;
+    }
+    .stApp h1::before,.stApp h2::before,.stApp h3::before,.stApp h4::before {
+        content:"";position:absolute;inset:0;z-index:-1;background:#b51628;
+        clip-path:polygon(0 19%,3% 11%,8% 14%,12% 6%,19% 10%,25% 4%,33% 9%,40% 3%,49% 8%,57% 4%,66% 9%,74% 3%,82% 10%,91% 6%,98% 17%,96% 31%,100% 42%,97% 56%,100% 71%,96% 83%,88% 87%,80% 94%,71% 89%,62% 97%,53% 92%,43% 98%,35% 92%,25% 96%,17% 88%,9% 93%,2% 82%,4% 66%,0 52%,3% 36%);
+    }
+    .stApp h1 *,.stApp h2 *,.stApp h3 *,.stApp h4 * {color:#ffe45c!important;}
+    .stApp [data-testid="stSidebar"],.stApp [data-testid="stSidebarContent"] {background:#e2f3fc;border-right:2px solid #79c9ed;}
+    .stApp [data-testid="stMetric"] {background:rgba(224,243,255,.95);border-left:4px solid #1578b8;border-radius:8px;padding:12px;}
+    .stApp button {border-color:#82c8eb;background:#e4f4ff;}
+    .stApp button:hover {border-color:#147ebc;background:#d1edff;}
+    .stApp button[kind="primary"],.stApp [data-testid="stBaseButton-primary"] {background:#07529b;color:white;border-color:#07529b;}
+    .stApp button[kind="primary"]:hover,.stApp [data-testid="stBaseButton-primary"]:hover {background:#0968b9;color:white;}
+    .stApp a {color:#07529b;}
+
     </style>""", unsafe_allow_html=True)
 
     try:
@@ -523,12 +543,12 @@ def main():
             commit('Stato del servizio aggiornato, senza ruotare.')
         st.caption('Se siamo già in battuta, il punto vinto NON ruota. Se siamo in ricezione, il punto vinto ruota antiorario e ci porta in battuta. Direzione antioraria mantenuta come richiesto; quella regolamentare è oraria.')
         st.markdown("""<style>
-        .st-key-court {background:#eaa76c;border:5px solid #fff;outline:2px solid #de7b35;border-radius:4px;padding:18px 12px 12px;}
+        .st-key-court {background:#56b9e7;border:5px solid #fff;outline:2px solid #07529b;border-radius:4px;padding:18px 12px 12px;}
         .st-key-court [data-testid="stButton"] {display:flex;justify-content:center;}
-        .st-key-court [data-testid="stButton"] button {border-radius:50%;width:76px;height:76px;min-height:76px;background:#153b65;color:white;border:4px solid white;box-shadow:0 2px 5px #875527;}
-        .st-key-court [class*="st-key-libero_"] button {background:#72cef4 !important;color:#102c46 !important;}
-        .st-key-bench_circle button {border-radius:50%;width:68px;height:68px;background:#153b65;color:white;border:3px solid white;}
-        .st-key-bench_circle [class*="st-key-libero_"] button {background:#72cef4 !important;color:#102c46 !important;}
+        .st-key-court [data-testid="stButton"] button {border-radius:50%;width:76px;height:76px;min-height:76px;background:#07529b;color:white;border:4px solid white;box-shadow:0 2px 5px #12577f;}
+        .st-key-court [class*="st-key-libero_"] button {background:#79dbff !important;color:#102c46 !important;}
+        .st-key-bench_circle button {border-radius:50%;width:68px;height:68px;background:#07529b;color:white;border:3px solid white;}
+        .st-key-bench_circle [class*="st-key-libero_"] button {background:#79dbff !important;color:#102c46 !important;}
         .st-key-court [data-testid="stButton"] button p {font-size:25px;font-weight:800;}
         .st-key-court [data-testid="stButton"] button:hover {background:#286da4;color:white;border-color:#ffe068;}
         .st-key-court [data-testid="stCaptionContainer"] {text-align:center;color:#202020;}
@@ -588,7 +608,7 @@ def main():
             st.subheader(f"Set {set_no} · Noi {current_score['us']} – {current_score['them']} Avversaria")
             clicked_pid = None
             with st.container(key='court'):
-                st.markdown('<div style="border-bottom:6px double #fff;text-align:center;font-weight:bold;color:#142c43;padding-bottom:8px;margin-bottom:14px">RETE · AVVERSARIA</div>', unsafe_allow_html=True)
+                st.markdown('<div style="border-bottom:6px double #fff;text-align:center;font-weight:bold;color:#07345f;padding-bottom:8px;margin-bottom:14px">RETE · AVVERSARIA</div>', unsafe_allow_html=True)
                 for row in [('4', '3', '2'), ('5', '6', '1')]:
                     columns = st.columns(3)
                     for column, position in zip(columns, row):
@@ -671,7 +691,7 @@ def main():
                 zones = ['4', '3', '2', '5', '6', '1']
                 groups = [{'header': 'Zona ' + z, 'items': [tokens[court[z]]] if court[z] else []} for z in zones]
                 groups.append({'header': 'Panchina', 'items': [tokens[p['id']] for p in allowed if p['id'] not in court.values()]})
-                styles = """.sortable-component {display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(150px,1.4fr);gap:8px;background:#eba76b;padding:15px;border:3px solid white;}
+                styles = """.sortable-component {display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(150px,1.4fr);gap:8px;background:#56b9e7;padding:15px;border:3px solid white;}
                 .sortable-container {margin:0!important;padding:8px;border:2px solid white;min-height:125px;}
                 .sortable-container:nth-child(4){grid-row:2;grid-column:1;}
                 .sortable-container:nth-child(5){grid-row:2;grid-column:2;}
@@ -679,13 +699,13 @@ def main():
                 .sortable-container:nth-child(7){grid-column:4;grid-row:1 / span 2;background:#f1f6fb;}
                 .sortable-container-body {min-height:80px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;}
                 .sortable-container-header {color:#14283f;font-size:14px;font-weight:bold;text-align:center;}
-                .sortable-item,.sortable-item:hover{box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:62px;height:62px;border-radius:50%;background:#153b65;color:white;font-size:22px;font-weight:bold;border:3px solid white;cursor:grab;padding:4px;}
+                .sortable-item,.sortable-item:hover{box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:62px;height:62px;border-radius:50%;background:#07529b;color:white;font-size:22px;font-weight:bold;border:3px solid white;cursor:grab;padding:4px;}
                 """
                 for lib in [p for p in allowed if p['role'] == 'Libero']:
                     for idx, group in enumerate(groups, 1):
                         for itemidx, token in enumerate(group['items'], 1):
                             if token == tokens[lib['id']]:
-                                styles += f'.sortable-container:nth-child({idx}) .sortable-item:nth-child({itemidx})' + '{background:#72cef4!important;color:#102c46!important;}'
+                                styles += f'.sortable-container:nth-child({idx}) .sortable-item:nth-child({itemidx})' + '{background:#79dbff!important;color:#102c46!important;}'
                 fingerprint = hashlib.sha256(json.dumps(groups, sort_keys=True).encode()).hexdigest()[:16]
                 dragged = sort_items(groups, multi_containers=True, custom_style=styles, key='drag_' + mid + str(set_no) + fingerprint + str(st.session_state.get('drag_revision', 0)))
                 if dragged != groups:
