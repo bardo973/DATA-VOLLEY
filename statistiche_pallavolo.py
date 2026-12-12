@@ -12,6 +12,7 @@ import json
 import os
 import uuid
 from collections import Counter
+from functools import lru_cache
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_FILE = APP_DIR / 'volley_statistiche_dati.json'
@@ -67,6 +68,91 @@ def body_image(selected=None):
         else:
             draw.polygon(points, fill=color, outline='#073e39', width=2)
     return image
+
+
+
+RECEPTION_MARKERS = {'Ace subito': ('#d82525', 'ring'), 'Palla in campo': ('#ffffff', 'dot'), 'Perfetta': ('#1676df', 'dot')}
+
+
+def reception_category(action):
+    # Sono ricezioni della nostra giocatrice, non ace fatti dalla nostra battitrice.
+    if action.get('skill') != 'Ricezione':
+        return None
+    outcome = action.get('outcome')
+    if outcome == 'Errore (0)':
+        return 'Ace subito'
+    if outcome in ('Positiva (2)', 'Negativa (1)'):
+        return 'Palla in campo'
+    if outcome == 'Perfetta (3)':
+        return 'Perfetta'
+    return None
+
+
+@lru_cache(maxsize=32)
+def body_zone_center(zone):
+    from PIL import Image, ImageDraw
+    for name, kind, points in BODY_SHAPES:
+        if name != zone:
+            continue
+        mask = Image.new('L', (360, 550), 0)
+        draw = ImageDraw.Draw(mask)
+        if kind == 'ellipse':
+            draw.ellipse(points, fill=1)
+        else:
+            draw.polygon(points, fill=1)
+        locations = [(x,y) for y in range(550) for x in range(360) if mask.getpixel((x,y))]
+        return (sum(x for x,y in locations)/len(locations), sum(y for x,y in locations)/len(locations))
+    return None
+
+
+def reception_map(actions):
+    from PIL import Image, ImageDraw, ImageFont
+    canvas = Image.new('RGB', (720, 1290), '#edf8f5')
+    canvas.paste(body_image().resize((720,1100)), (0,0))
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default(size=22)
+    title_font = ImageFont.load_default(size=23)
+    count_font = ImageFont.load_default(size=21)
+    groups = Counter((a.get('body_zone'), reception_category(a)) for a in actions
+                     if a.get('body_zone') in BODY_ZONES and reception_category(a))
+    rows = []
+    for zone in BODY_ZONES:
+        categories = [c for c in RECEPTION_MARKERS if groups[zone,c]]
+        if not categories:
+            continue
+        center = body_zone_center(zone)
+        offsets = [0] if len(categories) == 1 else ([-11,11] if len(categories)==2 else [-18,0,18])
+        for category, offset in zip(categories, offsets):
+            count = groups[zone,category]
+            if any(word in zone for word in ('Braccio', 'Avambraccio', 'Coscia', 'Gamba')):
+                # Sui segmenti stretti disponi i simboli lungo l’arto, non fuori.
+                lateral = (0.3 if 'destro' in zone else -0.3) * offset if 'braccio' in zone.lower() else 0
+                cx, cy = round((center[0]+lateral)*2), round((center[1]-offset)*2)
+            else:
+                cx, cy = round((center[0]+offset)*2), round(center[1]*2)
+            radius = 16
+            color, style = RECEPTION_MARKERS[category]
+            bounds = (cx-radius,cy-radius,cx+radius,cy+radius)
+            if style == 'ring':
+                draw.ellipse(bounds, fill='#edf8f5', outline=color, width=5)
+                ink = '#aa1818'
+            else:
+                draw.ellipse(bounds, fill=color, outline='#073e39' if color=='#ffffff' else color, width=2)
+                ink = '#073e39' if color=='#ffffff' else '#ffffff'
+            # I numeri indicano la quantità nella zona, non il numero di maglia.
+            if count > 1:
+                text = str(count) if count < 100 else '99+'
+                draw.text((cx,cy), text, font=count_font if count<100 else ImageFont.load_default(size=15), fill=ink, anchor='mm')
+            rows.append({'Zona del corpo':zone, 'Categoria':category, 'Ricezioni':count})
+    draw.text((24,1115), 'Ricezioni per zona · numero = palloni rilevati', font=title_font, fill='#073e39')
+    for i,(category,(color,style)) in enumerate(RECEPTION_MARKERS.items()):
+        cy=1163+i*40
+        draw.ellipse((26,cy-13,52,cy+13), fill='#edf8f5' if style=='ring' else color,
+                     outline=color if style=='ring' else '#073e39', width=4 if style=='ring' else 1)
+        draw.text((66,cy),category,font=font,fill='#073e39',anchor='lm')
+    buffer = io.BytesIO()
+    canvas.save(buffer,'PNG')
+    return buffer.getvalue(), rows
 
 
 def body_zone_at(x, y, width=360, height=550):
@@ -963,6 +1049,33 @@ def main():
             st.subheader('Riepilogo individuale')
             st.dataframe(pd.DataFrame(rows)[summary_keys], hide_index=True, use_container_width=True)
             st.download_button('Esporta statistiche individuali CSV', csv_bytes(rows), 'statistiche_giocatrici.csv', 'text/csv')
+        st.subheader('Mappe delle ricezioni · giocatrice per giocatrice')
+        st.caption('Cerchio rosso: ace subito / ricezione errore (0). Pallino bianco: ricezione positiva (2) o negativa (1), palla in campo. Pallino blu: ricezione perfetta (3). Gli ace realizzati in battuta non sono inclusi.')
+        st.caption('I simboli sono raggruppati per zona del corpo: il numero indica quanti palloni, non il numero di maglia. Categorie diverse nella stessa zona sono disposte vicine, lungo la parte del corpo. Le ricezioni senza zona non sono posizionate sulla sagoma.')
+        map_default = [pid for pid in players if any(a['player_id'] == pid and a['skill']=='Ricezione' for a in actions)]
+        map_selection = st.multiselect('Giocatrici da mostrare nelle mappe', list(players), default=map_default,
+                                       format_func=lambda x:label_player(players[x]), key='body_maps_players_' + page)
+        if not map_selection:
+            st.info('Seleziona le giocatrici per visualizzarne le sagome. Registra ricezioni con la zona del corpo per popolare le mappe.')
+        export_maps = []
+        for start in range(0,len(map_selection),2):
+            map_columns = st.columns(2)
+            for column,pid in zip(map_columns,map_selection[start:start+2]):
+                with column:
+                    pa = [a for a in actions if a['player_id']==pid and a['skill']=='Ricezione']
+                    png,map_rows = reception_map(pa)
+                    st.markdown('**' + label_player(players[pid]).replace('*','') + '**')
+                    st.image(png, use_container_width=True)
+                    total_count = len(pa)
+                    no_zone = sum(not a.get('body_zone') for a in pa)
+                    counts = Counter(reception_category(a) for a in pa)
+                    st.caption(f"Ricezioni: {total_count} · Rosse: {counts['Ace subito']} · Bianche: {counts['Palla in campo']} · Blu: {counts['Perfetta']} · Senza zona: {no_zone}")
+                    st.download_button('Scarica mappa PNG',png,'mappa_ricezioni_' + str(players[pid]['number']) + '_' + pid[:6] + '.png','image/png',key='download_body_map_' + page + pid)
+                    if map_rows:
+                        st.dataframe(pd.DataFrame(map_rows),hide_index=True,use_container_width=True)
+                    export_maps.extend({'Giocatrice':players[pid]['name'], 'Maglia':players[pid]['number'], **row} for row in map_rows)
+        if export_maps:
+            st.download_button('Esporta tutte le mappe in CSV',csv_bytes(export_maps),'mappe_ricezioni.csv','text/csv',key='body_maps_csv_' + page)
         with st.expander('Riepilogo delle zone del corpo'):
             st.caption('Zone riferite alla persona colpita dalla palla, non necessariamente alla giocatrice che esegue il fondamentale. Il riepilogo rispetta i filtri di partite e set.')
             body_players = [None] + list(players)
