@@ -451,6 +451,50 @@ def statistics(actions):
     }
 
 
+def fundamental_rows(actions, roster, skill, by_player=False, by_set=False, set_numbers=None):
+    """Riepiloghi indipendenti per fondamentale; non modifica i dati salvati."""
+    relevant = [a for a in actions if a['skill'] == skill]
+    sets = list(set_numbers if set_numbers is not None else range(1, 6)) if by_set else [None]
+    people = list(roster) if by_player else [None]
+    if by_player and any(a.get('player_id') not in roster for a in relevant):
+        people.append(None)
+    result = []
+    for number in sets:
+        for pid in people:
+            subset = [a for a in relevant if (number is None or int(a['set']) == number)
+                      and (not by_player or (a.get('player_id') == pid if pid is not None else a.get('player_id') not in roster))]
+            row = {}
+            if by_set:
+                row['Set'] = number
+            if by_player:
+                person = roster.get(pid)
+                row['Giocatrice'] = person['name'] if person else 'Squadra / non attribuito'
+                row['Maglia'] = person['number'] if person else ''
+            else:
+                row['Squadra'] = 'Totale squadra'
+            row['Fondamentale'] = skill
+            row['Totale'] = len(subset)
+            counts = Counter(a['outcome'] for a in subset)
+            for outcome in OUTCOMES[skill]:
+                row[outcome] = counts[outcome]
+                row[outcome + ' %'] = percent(counts[outcome], len(subset))
+            # Eventuali esiti di vecchie versioni non vanno persi nei conteggi.
+            row['Esiti non classificati'] = sum(n for outcome, n in counts.items() if outcome not in OUTCOMES[skill])
+            stats = statistics(subset)
+            indicators = {
+                'Battuta': ['Ace %', 'Efficienza battuta %'],
+                'Ricezione': ['Ricezione positiva %', 'Ricezione perfetta %', 'Efficienza ricezione %'],
+                'Palleggio': ['Palleggio perfetto %'],
+                'Attacco': ['Attacco vincente %', 'Efficienza attacco %'],
+                'Muro': ['Efficienza muro %'],
+                'Difesa': ['Difesa positiva %'],
+            }
+            for indicator in indicators.get(skill, []):
+                row[indicator] = stats[indicator]
+            result.append(row)
+    return result
+
+
 def csv_bytes(rows):
     if not rows:
         return b''
@@ -1365,12 +1409,42 @@ def main():
             st.subheader('Riepilogo individuale')
             st.dataframe(pd.DataFrame(rows)[summary_keys], hide_index=True, use_container_width=True)
             st.download_button('Esporta statistiche individuali CSV', csv_bytes(rows), 'statistiche_giocatrici.csv', 'text/csv')
+        st.subheader('Fondamentali · squadra, giocatrici e set')
+        st.caption('Ogni fondamentale mostra tutti gli esiti: conteggi, percentuali e indicatori specifici. Le quattro tabelle rispettano le partite e il set selezionati in alto. Se scegli più partite, Set 1 somma i primi set delle partite selezionate, e così via. Le righe a zero non indicano necessariamente che la giocatrice abbia giocato.')
+        detail_skill = st.selectbox('Fondamentale da analizzare', list(OUTCOMES), key='detail_skill_' + page)
+        detail_sets = list(range(1, 6)) if set_filter == 'Tutti' else [int(set_filter)]
+        detail_groups = [
+            ('Totale squadra', False, False, 'squadra'),
+            ('Totale per giocatrice', True, False, 'giocatrici'),
+            ('Squadra divisa per set', False, True, 'squadra_set'),
+            ('Ogni giocatrice divisa per set', True, True, 'giocatrici_set'),
+        ]
+        for title, per_player, per_set, suffix in detail_groups:
+            st.markdown('**' + title + ' · ' + detail_skill + '**')
+            detail_rows = fundamental_rows(actions, players, detail_skill, per_player, per_set, detail_sets)
+            if detail_rows:
+                st.dataframe(pd.DataFrame(detail_rows), hide_index=True, use_container_width=True)
+                st.download_button('Esporta ' + title.lower() + ' CSV', csv_bytes(detail_rows),
+                                   'fondamentale_' + suffix + '.csv', 'text/csv', key='detail_csv_' + page + suffix)
+            else:
+                st.info('Nessuna giocatrice presente nella rosa.')
+        all_details = []
+        for skill in OUTCOMES:
+            for title, per_player, per_set, suffix in detail_groups:
+                for row in fundamental_rows(actions, players, skill, per_player, per_set, detail_sets):
+                    all_details.append({'Vista': title, **row})
+        if all_details:
+            all_columns = list(dict.fromkeys(k for row in all_details for k in row))
+            normalized_details = [{k: row.get(k, '') for k in all_columns} for row in all_details]
+            st.download_button('Esporta tutti i fondamentali, giocatrici e set CSV', csv_bytes(normalized_details),
+                               'fondamentali_completi.csv', 'text/csv', key='all_details_csv_' + page)
+        st.caption('Le percentuali sono calcolate sui tentativi del singolo fondamentale nella relativa riga; senza tentativi restano vuote. Le azioni non attribuite a una giocatrice compaiono in una riga separata e sono incluse nel totale squadra.')
         st.subheader('Mappe delle ricezioni · giocatrice per giocatrice')
         st.caption('Pallino rosso pieno: ace subito / ricezione errore (0). Pallino bianco: ricezione positiva (2) o negativa (1), palla in campo. Pallino blu: ricezione perfetta (3). Gli ace realizzati in battuta non sono inclusi.')
         st.caption('Un pallino rappresenta una ricezione nella posizione esatta selezionata sulla foto, anche fuori dal corpo. I punti coincidenti possono sovrapporsi; i conteggi completi sono mostrati sotto. Le vecchie ricezioni senza coordinate su questa foto non vengono collocate automaticamente.')
         map_default = [pid for pid in players if any(a['player_id'] == pid and a['skill']=='Ricezione' for a in actions)]
-        map_selection = st.multiselect('Giocatrici da mostrare nelle mappe', list(players), default=map_default,
-                                       format_func=lambda x:label_player(players[x]), key='body_maps_players_' + page)
+        map_selection = st.multiselect('Giocatrici da mostrare nelle mappe', [None] + list(players), default=map_default,
+                                       format_func=lambda x:'Totale squadra' if x is None else label_player(players[x]), key='body_maps_players_' + page)
         if not map_selection:
             st.info('Seleziona le giocatrici per visualizzarne le sagome. Registra ricezioni con la zona del corpo per popolare le mappe.')
         export_maps = []
@@ -1378,15 +1452,15 @@ def main():
             map_columns = st.columns(2)
             for column,pid in zip(map_columns,map_selection[start:start+2]):
                 with column:
-                    pa = [a for a in actions if a['player_id']==pid and a['skill']=='Ricezione']
+                    pa = [a for a in actions if (pid is None or a['player_id']==pid) and a['skill']=='Ricezione']
                     png,map_rows = reception_map(pa)
-                    st.markdown('**' + label_player(players[pid]).replace('*','') + '**')
+                    st.markdown('**' + ('Totale squadra' if pid is None else label_player(players[pid]).replace('*','')) + '**')
                     st.image(png, use_container_width=True)
                     total_count = len(pa)
                     no_zone = sum(not a.get('reception_point') for a in pa)
                     counts = Counter(reception_category(a) for a in pa)
                     st.caption(f"Ricezioni: {total_count} · Rosse: {counts['Ace subito']} · Bianche: {counts['Palla in campo']} · Blu: {counts['Perfetta']} · Senza punto sulla foto: {no_zone}")
-                    st.download_button('Scarica mappa PNG',png,'mappa_ricezioni_' + str(players[pid]['number']) + '_' + pid[:6] + '.png','image/png',key='download_body_map_' + page + pid)
+                    st.download_button('Scarica mappa PNG',png,'mappa_ricezioni_' + ('squadra' if pid is None else str(players[pid]['number']) + '_' + pid[:6]) + '.png','image/png',key='download_body_map_' + page + (pid or 'squadra'))
                     if map_rows:
                         st.dataframe(pd.DataFrame(map_rows),hide_index=True,use_container_width=True)
                     legacy=[a for a in pa if not a.get('reception_point') and a.get('body_zone') in [z for z,kind,points in BODY_SHAPES]]
@@ -1395,7 +1469,7 @@ def main():
                             st.caption('Queste zone sono state registrate sulla vecchia sagoma. Aggiorna il pallino dal registro per collocarle sulla nuova foto.')
                             st.image(legacy_reception_map(legacy)[0],use_container_width=True)
 
-                    export_maps.extend({'Giocatrice':players[pid]['name'], 'Maglia':players[pid]['number'], **row} for row in map_rows)
+                    export_maps.extend({'Giocatrice':players[pid]['name'] if pid is not None else 'Totale squadra', 'Maglia':players[pid]['number'] if pid is not None else '', **row} for row in map_rows)
         if export_maps:
             st.download_button('Esporta tutte le mappe in CSV',csv_bytes(export_maps),'mappe_ricezioni.csv','text/csv',key='body_maps_csv_' + page)
         with st.expander('Traiettorie degli attacchi per giocatrice'):
@@ -1403,26 +1477,26 @@ def main():
             if not attack_players:
                 st.info('Registra gli attacchi con partenza e arrivo per vedere il riepilogo.')
             else:
-                attack_pid=st.selectbox('Giocatrice · traiettorie',attack_players,format_func=lambda x:label_player(players[x]),key='attack_summary_' + page)
+                attack_pid=st.selectbox('Giocatrice · traiettorie',attack_players + [None],format_func=lambda x:'Totale squadra' if x is None else label_player(players[x]),key='attack_summary_' + page)
                 attack_outcomes=st.multiselect('Esiti attacco da visualizzare',OUTCOMES['Attacco'],key='attack_outcomes_' + page)
-                attacks=[a for a in actions if a['player_id']==attack_pid and a['skill']=='Attacco' and (not attack_outcomes or a['outcome'] in attack_outcomes)]
+                attacks=[a for a in actions if (attack_pid is None or a['player_id']==attack_pid) and a['skill']=='Attacco' and (not attack_outcomes or a['outcome'] in attack_outcomes)]
                 st.caption('Blu: punto · Bianco: in gioco · Rosso: errore / murato. Le frecce collegano partenza e arrivo; le coordinate sono grafiche, non distanze reali.')
                 image=attack_image(actions=attacks);st.image(image,use_container_width=True)
                 output=io.BytesIO();image.save(output,'PNG')
-                st.download_button('Scarica traiettorie PNG',output.getvalue(),'traiettorie_' + attack_pid[:6] + '.png','image/png',key='attack_png_' + page)
+                st.download_button('Scarica traiettorie PNG',output.getvalue(),'traiettorie_' + (attack_pid[:6] if attack_pid is not None else 'squadra') + '.png','image/png',key='attack_png_' + page)
                 st.caption('Attacchi: ' + str(len(attacks)) + ' · Senza traiettoria: ' + str(sum(not a.get('attack_path') for a in attacks)))
         with st.expander('Riepilogo alzate sulla rete'):
             setting_players = [pid for pid in players if any(a['player_id']==pid and a['skill']=='Palleggio' for a in actions)]
             if not setting_players:
                 st.info('Registra palleggi con un punto sulla rete per visualizzare il riepilogo.')
             else:
-                setting_pid = st.selectbox('Giocatrice · alzate',setting_players,format_func=lambda x:label_player(players[x]),key='setting_summary_' + page)
-                setting_actions = [a for a in actions if a['player_id']==setting_pid and a['skill']=='Palleggio']
+                setting_pid = st.selectbox('Giocatrice · alzate',setting_players + [None],format_func=lambda x:'Totale squadra' if x is None else label_player(players[x]),key='setting_summary_' + page)
+                setting_actions = [a for a in actions if (setting_pid is None or a['player_id']==setting_pid) and a['skill']=='Palleggio']
                 st.caption('Blu: perfette. Bianco: positive o imprecise. Rosso: errori. Sono posizioni grafiche sulla foto, non misure reali di distanza o altezza.')
                 image = net_image(actions=setting_actions)
                 st.image(image,use_container_width=True)
                 output = io.BytesIO();image.save(output,'PNG')
-                st.download_button('Scarica mappa alzate PNG',output.getvalue(),'alzate_' + setting_pid[:6] + '.png','image/png',key='download_setting_' + page)
+                st.download_button('Scarica mappa alzate PNG',output.getvalue(),'alzate_' + (setting_pid[:6] if setting_pid is not None else 'squadra') + '.png','image/png',key='download_setting_' + page)
                 st.caption('Palleggi rilevati: ' + str(len(setting_actions)) + ' · Senza punto: ' + str(sum(not a.get('set_point') for a in setting_actions)))
         with st.expander('Riepilogo delle zone del corpo'):
             st.caption('Zone riferite alla persona colpita dalla palla, non necessariamente alla giocatrice che esegue il fondamentale. Il riepilogo rispetta i filtri di partite e set.')
