@@ -467,6 +467,120 @@ def statistics(actions):
     }
 
 
+def normalize_voice(text):
+    import re, unicodedata
+    text = ''.join(c for c in unicodedata.normalize('NFKD', str(text).lower()) if not unicodedata.combining(c))
+    return ' '.join(re.findall(r'[a-z0-9]+', text))
+
+
+def parse_voice_action(text, roster):
+    import re
+    t = normalize_voice(text)
+    if not t:
+        raise ValueError('Pronuncia numero di maglia, fondamentale ed esito.')
+    if any(word in t.split() for word in ['poi', 'successivamente']):
+        raise ValueError('Inserisci una sola azione per registrazione vocale.')
+    words = t.split()
+    def phrase(value):
+        return bool(re.search(r'(?<!\w)' + re.escape(value) + r'(?!\w)', t))
+    if phrase('punto nostro') or phrase('punto squadra'):
+        return {'player_id': None, 'skill': 'Altro', 'outcome': 'Punto squadra'}
+    if phrase('punto avversario') or phrase('punto avversaria') or phrase('errore squadra'):
+        return {'player_id': None, 'skill': 'Altro', 'outcome': 'Errore squadra'}
+    aliases = {'Battuta': ['battuta','servizio','ace'], 'Ricezione': ['ricezione'],
+               'Palleggio': ['palleggio','alzata'], 'Attacco': ['attacco','schiacciata'],
+               'Muro': ['muro'], 'Difesa': ['difesa']}
+    skills = [skill for skill, values in aliases.items() if any(phrase(value) for value in values)]
+    if len(skills) != 1:
+        raise ValueError('Specifica un solo fondamentale: battuta, ricezione, palleggio, attacco, muro o difesa.')
+    skill = skills[0]
+    number_words = ['zero','uno','due','tre','quattro','cinque','sei','sette','otto','nove','dieci','undici','dodici','tredici','quattordici','quindici','sedici','diciassette','diciotto','diciannove','venti','ventuno','ventidue','ventitre','ventiquattro','venticinque','ventisei','ventisette','ventotto','ventinove','trenta']
+    numbers = [int(w) if w.isdigit() else number_words.index(w) for w in words if w.isdigit() or w in number_words]
+    if len(numbers) > 1:
+        raise ValueError('Pronuncia un solo numero di maglia; usa parole come perfetta o errore per l’esito.')
+    candidates = [pid for pid, player in roster.items() if numbers and int(player['number']) == numbers[0]]
+    named = [pid for pid, player in roster.items() if phrase(normalize_voice(player['name']))]
+    if not numbers:
+        candidates = named
+    elif named and set(named) != set(candidates):
+        raise ValueError('Nome e numero di maglia non corrispondono: correggi il testo.')
+    if len(candidates) != 1:
+        raise ValueError('Giocatrice non identificata in modo univoco. Usa il numero di maglia presente nella rosa.')
+    outcome_aliases = {
+        'Battuta': {'Ace':['ace'], 'In gioco':['in gioco','neutra','neutro'], 'Errore':['errore','sbagliata']},
+        'Ricezione': {'Perfetta (3)':['perfetta'], 'Positiva (2)':['positiva'], 'Negativa (1)':['negativa'], 'Errore (0)':['errore']},
+        'Palleggio': {'Perfetta (3)':['perfetta','perfetto'], 'Positiva (2)':['positiva','positivo'], 'Imprecisa (1)':['imprecisa','impreciso'], 'Errore (0)':['errore']},
+        'Attacco': {'Punto':['punto','vincente'], 'In gioco':['in gioco','neutra','neutro'], 'Errore':['errore','fuori'], 'Murato':['murato','murata']},
+        'Muro': {'Punto':['punto','vincente'], 'Tocco utile':['tocco utile','tocco'], 'Errore':['errore']},
+        'Difesa': {'Positiva':['positiva'], 'Negativa':['negativa']},
+    }
+    outcomes = [outcome for outcome, values in outcome_aliases[skill].items() if any(phrase(value) for value in values)]
+    if len(outcomes) != 1:
+        raise ValueError('Esito mancante o ambiguo. Specifica: ' + ', '.join(OUTCOMES[skill]) + '.')
+    return {'player_id': candidates[0], 'skill': skill, 'outcome': outcomes[0]}
+
+
+def voice_model_ready():
+    return (APP_DIR / 'modello_voce' / 'am' / 'final.mdl').is_file()
+
+
+def download_voice_model():
+    import urllib.request, zipfile, shutil
+    folder = APP_DIR / 'modello_voce'
+    staging = APP_DIR / 'modello_voce_installazione'
+    staging.mkdir(exist_ok=True)
+    archive = staging / 'italiano.zip'
+    try:
+        with urllib.request.urlopen('https://alphacephei.com/vosk/models/vosk-model-small-it-0.22.zip', timeout=60) as response, archive.open('wb') as output:
+            total = 0
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 100 * 1024 * 1024:
+                    raise ValueError('Download troppo grande.')
+                output.write(chunk)
+        with zipfile.ZipFile(archive) as z:
+            if sum(item.file_size for item in z.infolist()) > 300 * 1024 * 1024:
+                raise ValueError('Archivio troppo grande.')
+            for item in z.infolist():
+                relative = Path(item.filename)
+                if relative.is_absolute() or '..' in relative.parts or '\\' in item.filename:
+                    raise ValueError('Archivio non valido.')
+            z.extractall(staging)
+        extracted = staging / 'vosk-model-small-it-0.22'
+        if not (extracted / 'am' / 'final.mdl').is_file():
+            raise ValueError('Modello italiano non valido.')
+        if folder.exists():
+            shutil.rmtree(folder)
+        extracted.rename(folder)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def transcribe_voice_audio(audio_bytes, model):
+    import wave
+    from vosk import KaldiRecognizer
+    if len(audio_bytes) > 10 * 1024 * 1024:
+        raise ValueError('Registrazione troppo lunga. Usa una frase breve.')
+    with wave.open(io.BytesIO(audio_bytes), 'rb') as audio:
+        if audio.getnchannels() != 1 or audio.getsampwidth() != 2 or audio.getcomptype() != 'NONE':
+            raise ValueError('Formato audio non supportato. Registra dal microfono dell’app.')
+        if audio.getnframes() / audio.getframerate() > 30:
+            raise ValueError('Massimo 30 secondi: pronuncia una sola azione.')
+        recognizer = KaldiRecognizer(model, audio.getframerate())
+        texts = []
+        while True:
+            chunk = audio.readframes(4000)
+            if not chunk:
+                break
+            if recognizer.AcceptWaveform(chunk):
+                texts.append(json.loads(recognizer.Result()).get('text', ''))
+        texts.append(json.loads(recognizer.FinalResult()).get('text', ''))
+    return ' '.join(t for t in texts if t).strip()
+
+
 def band_efficiency_rows(data, match_id, set_no=None):
     actions = [a for a in data['actions'] if a['match_id'] == match_id
                and (set_no is None or a['set'] == set_no)]
@@ -710,6 +824,24 @@ def main():
     import pandas as pd
 
     st.set_page_config(page_title='Volley Statistiche', page_icon='🏐', layout='wide')
+    compact = st.sidebar.toggle('Grafica compatta', value=True, key='compact_layout')
+    click_width = 420 if compact else 'stretch'
+    if compact:
+        st.markdown("""<style>
+        .stMainBlockContainer,.block-container{padding-top:1rem!important;padding-bottom:1rem!important;}
+        .stApp h1{font-size:1.65rem!important;margin:.25rem 0!important;}
+        .stApp h2{font-size:1.35rem!important;margin:.2rem 0!important;}
+        .stApp h3{font-size:1.1rem!important;margin:.15rem 0!important;}
+        .stApp p,.stApp label{font-size:.9rem;}
+        .stApp [data-testid="stVerticalBlock"]{gap:.45rem;}
+        .stApp [data-testid="stMetric"]{padding:5px!important;}
+        .stApp [data-testid="stMetricValue"]{font-size:1.45rem!important;}
+        .stApp [data-testid="stAlert"]{padding:.35rem .6rem!important;}
+        .stApp h1,.stApp h2,.stApp h3{padding:.3em .65em!important;}
+        .stApp [data-testid="stButton"] button{min-height:2rem;padding:.2rem .55rem;}
+        .stDialog [data-testid="stVerticalBlock"]{gap:.35rem;}
+        </style>""", unsafe_allow_html=True)
+
     static_dir = APP_DIR / 'static'
     static_dir.mkdir(exist_ok=True)
     brush_file = static_dir / 'pennellata_rossa.png'
@@ -956,17 +1088,24 @@ def main():
             commit('Stato del servizio aggiornato, senza ruotare.')
         st.caption('Se siamo già in battuta, il punto vinto NON ruota. Se siamo in ricezione, il punto vinto ruota in senso ORARIO e ci porta in battuta. Puoi correggere i giri dai comandi sotto il campo.')
         st.markdown("""<style>
-        .st-key-court {background:repeating-linear-gradient(90deg,rgba(166,120,65,.05) 0,rgba(166,120,65,.05) 2px,transparent 2px,transparent 38px),#e4ca9d;border:5px solid #fff;outline:10px solid #c72586;border-radius:4px;padding:18px 12px 12px;}
+        .st-key-court {background:repeating-linear-gradient(90deg,rgba(166,120,65,.05) 0,rgba(166,120,65,.05) 2px,transparent 2px,transparent 38px),#e4ca9d;border:5px solid #fff;outline:10px solid #c72586;border-radius:4px;padding:8px 8px 6px;}
         .st-key-court [data-testid="stButton"] {display:flex;justify-content:center;}
-        .st-key-court [data-testid="stButton"] button {border-radius:50%;width:76px;height:76px;min-height:76px;background:#f5502f;color:white;border:4px solid white;box-shadow:0 2px 5px #0c6e65;}
+        .st-key-court [data-testid="stButton"] button {border-radius:50%;width:48px;height:48px;min-height:48px;background:#f5502f;color:white;border:4px solid white;box-shadow:0 2px 5px #0c6e65;}
         .st-key-court [class*="st-key-libero_"] button {background:#79dbff !important;color:#102c46 !important;}
-        .st-key-bench_circle button {border-radius:50%;width:68px;height:68px;background:#f5502f;color:white;border:3px solid white;}
+        .st-key-bench_circle button {border-radius:50%;width:44px;height:44px;background:#f5502f;color:white;border:3px solid white;}
         .st-key-bench_circle [class*="st-key-libero_"] button {background:#79dbff !important;color:#102c46 !important;}
-        .st-key-court [data-testid="stButton"] button p {font-size:25px;font-weight:800;}
+        .st-key-court [data-testid="stButton"] button p {font-size:18px;font-weight:800;}
         .st-key-court [data-testid="stButton"] button:hover {background:#dd3d23;color:white;border-color:#ffe068;}
         .st-key-court [data-testid="stCaptionContainer"] {text-align:center;color:#073e39;}
-        @media(max-width:600px){.st-key-court [data-testid="stButton"] button{width:56px;height:56px;min-height:56px;}}
+        @media(max-width:600px){.st-key-court [data-testid="stButton"] button{width:44px;height:44px;min-height:44px;}}
         </style>""", unsafe_allow_html=True)
+
+        if not compact:
+            st.markdown('''<style>
+            .st-key-court [data-testid="stButton"] button{width:76px;height:76px;min-height:76px;}
+            .st-key-bench_circle button{width:68px;height:68px;}
+            .st-key-court [data-testid="stButton"] button p{font-size:25px;}
+            </style>''', unsafe_allow_html=True)
 
         def record_action(pid, skill, outcome, body_zone=None, body_point=None, set_point=None, reception_point=None, attack_path=None):
             side = point_side(skill, outcome)
@@ -1042,10 +1181,10 @@ def main():
                 try:
                     from streamlit_image_coordinates import streamlit_image_coordinates
                 except ImportError:
-                    st.image(attack_image(trajectory,state['outcome']),use_container_width=True)
+                    st.image(attack_image(trajectory,state['outcome']),width=420 if compact else None)
                     st.warning('Aggiorna requirements.txt per attivare il click sul campo.')
                 else:
-                    clicked=streamlit_image_coordinates(attack_image(trajectory,state['outcome']),width='stretch',key='attack_click_' + state['body_nonce'],cursor='crosshair')
+                    clicked=streamlit_image_coordinates(attack_image(trajectory,state['outcome']),width=click_width,key='attack_click_' + state['body_nonce'],cursor='crosshair')
                     if clicked:
                         event=clicked.get('unix_time',str(clicked))
                         if state.get('attack_event')!=event:
@@ -1080,10 +1219,10 @@ def main():
                 try:
                     from streamlit_image_coordinates import streamlit_image_coordinates
                 except ImportError:
-                    st.image(reception_photo(state.get('reception_point'),state['outcome']),use_container_width=True)
+                    st.image(reception_photo(state.get('reception_point'),state['outcome']),width=340 if compact else None)
                     st.warning('Aggiorna requirements.txt per attivare il click sulla foto.')
                 else:
-                    click=streamlit_image_coordinates(reception_photo(state.get('reception_point'),state['outcome']),width='stretch',
+                    click=streamlit_image_coordinates(reception_photo(state.get('reception_point'),state['outcome']),width=340 if compact else 'stretch',
                         key='reception_photo_' + mid + str(set_no) + pid + state['body_nonce'],cursor='crosshair')
                     if click:
                         event=click.get('unix_time',str(click))
@@ -1114,10 +1253,10 @@ def main():
                 try:
                     from streamlit_image_coordinates import streamlit_image_coordinates
                 except ImportError:
-                    st.image(net_image(state.get('set_point')),use_container_width=True)
+                    st.image(net_image(state.get('set_point')),width=420 if compact else None)
                     st.warning('Aggiorna requirements.txt per attivare il click sulla rete.')
                 else:
-                    clicked = streamlit_image_coordinates(net_image(state.get('set_point')), width='stretch',
+                    clicked = streamlit_image_coordinates(net_image(state.get('set_point')), width=click_width,
                         key='setting_net_' + mid + str(set_no) + pid + state['body_nonce'],cursor='crosshair')
                     if clicked:
                         event = clicked.get('unix_time', str(clicked))
@@ -1153,7 +1292,7 @@ def main():
                     st.image(body_image(state.get('body_zone')), width=280)
                     st.info('Per cliccare sulla sagoma aggiorna requirements.txt. Puoi intanto scegliere la zona dal menu.')
                 else:
-                    clicked = streamlit_image_coordinates(body_image(state.get('body_zone')), width=280,
+                    clicked = streamlit_image_coordinates(body_image(state.get('body_zone')), width=200 if compact else 280,
                                                           key='body_click_' + mid + str(set_no) + pid + state['body_nonce'],
                                                           cursor='crosshair')
                     if clicked and isinstance(clicked, dict):
@@ -1188,6 +1327,74 @@ def main():
                     st.rerun(scope='fragment')
             st.caption('I punti nostri ruotano solo se eravamo in ricezione. Gli errori punto assegnano un punto avversario e ci portano in ricezione. Le difese negative non assegnano automaticamente un punto.')
 
+        with st.expander('🎙️ Inserimento vocale · una frase per azione'):
+            st.caption('Esempi: “Numero sette ricezione perfetta”, “Dodici attacco punto”, “Tre battuta ace”, “Punto avversario”. Registra, ferma il microfono, trascrivi e conferma. Puoi correggere il testo prima di salvare.')
+            st.caption('Nessun ascolto continuo. Il comando registra fondamentale ed esito senza punti sulle foto: usa il campo per aggiungerli o correggerli. Se usi il cloud, l’audio viene inviato al server della tua app, non a servizi vocali esterni.')
+            try:
+                from vosk import Model, SetLogLevel
+                voice_available = True
+            except ImportError:
+                voice_available = False
+                st.info('Per attivare la voce aggiorna le dipendenze con requirements.txt incluso nel pacchetto, poi riavvia l’app. Puoi già inserire il comando nel campo testo.')
+            if voice_available and not voice_model_ready():
+                st.info('Prima attivazione: scarica il modello italiano gratuito (circa 48 MB). Dopo il download la trascrizione locale funziona offline.')
+                if st.button('Scarica e attiva la voce italiana', key='install_voice_model'):
+                    try:
+                        with st.spinner('Scarico il modello italiano…'):
+                            download_voice_model()
+                    except Exception:
+                        st.warning('Non riesco a scaricare il modello. Controlla la connessione o segui le istruzioni nel file LEGGIMI.')
+                    else:
+                        st.rerun()
+            recording = st.audio_input('Registra il fondamentale', sample_rate=16000, key='voice_audio_' + mid + str(set_no))
+            voice_text_key = 'voice_text_' + mid + str(set_no)
+            if st.button('Trascrivi registrazione', key='transcribe_' + mid + str(set_no), disabled=recording is None or not voice_available or not voice_model_ready()):
+                try:
+                    @st.cache_resource(show_spinner=False)
+                    def cached_voice_model():
+                        SetLogLevel(-1)
+                        return Model(str(APP_DIR / 'modello_voce'))
+                    with st.spinner('Ascolto la frase…'):
+                        text = transcribe_voice_audio(recording.getvalue(), cached_voice_model())
+                    if text:
+                        st.session_state[voice_text_key] = text
+                    else:
+                        st.warning('Non ho riconosciuto parole. Riprova vicino al microfono, con una frase breve.')
+                except ValueError as error:
+                    st.warning(str(error))
+                except Exception:
+                    st.warning('Non riesco a trascrivere l’audio. Controlla il modello italiano o inserisci il testo manualmente.')
+            voice_text = st.text_input('Comando riconosciuto · modificabile', key=voice_text_key)
+            command = None
+            if voice_text.strip():
+                try:
+                    command = parse_voice_action(voice_text, players)
+                except ValueError as error:
+                    st.warning(str(error))
+                else:
+                    who = label_player(players[command['player_id']]) if command['player_id'] else 'Squadra'
+                    st.success(who + ' · ' + command['skill'] + ' · ' + command['outcome'] + ' · Set ' + str(set_no))
+            command_token = hashlib.sha256((mid + str(set_no) + voice_text + str(recording.getvalue() if recording else b'')).encode()).hexdigest()
+            already_saved = st.session_state.get('voice_saved_token') == command_token
+            if st.button('Conferma e registra comando', key='save_voice_' + mid + str(set_no), type='primary', disabled=command is None or already_saved):
+                # commit interrompe il flusso dopo il salvataggio. Memorizza il token
+                # prima, così il comando non è duplicato al riavvio della pagina.
+                if command['player_id'] is not None and command['player_id'] not in court.values():
+                    st.warning('Questa giocatrice non è nel campo del set selezionato. Inseriscila prima di registrare l’azione.')
+                elif point_side(command['skill'], command['outcome']) == 'us' and any(value is None for value in court.values()):
+                    st.warning('Completa le sei posizioni prima di registrare il punto.')
+                elif point_side(command['skill'], command['outcome']) and m['sets'][set_no-1][point_side(command['skill'], command['outcome'])] >= 100:
+                    st.warning('Il punteggio ha raggiunto il limite consentito.')
+                else:
+                    st.session_state['voice_saved_token'] = command_token
+                    record_action(command['player_id'], command['skill'], command['outcome'])
+            if already_saved:
+                st.caption('Comando già registrato. Per un’altra azione registra una nuova frase o premi Nuovo comando.')
+            def reset_voice_command():
+                st.session_state[voice_text_key] = ''
+                st.session_state.pop('voice_saved_token', None)
+            st.button('Nuovo comando', key='new_voice_' + mid + str(set_no), on_click=reset_voice_command)
+
         field, bench = st.columns([3, 2])
         with field:
             current_score = m['sets'][set_no-1]
@@ -1213,8 +1420,7 @@ def main():
             if st.button('Punto avversario non attribuito', key='unassigned_loss_' + mid, use_container_width=True):
                 record_action(None, 'Altro', 'Errore squadra')
             st.caption('Non duplicare punti già registrati tramite un fondamentale. Il punto avversario non attribuito è contato come errore squadra generico.')
-            with st.container():
-                st.subheader('Correggi i giri del set')
+            with st.expander('Correggi i giri del set · orario / antiorario'):
                 st.caption('Sposta tutta la formazione del set selezionato senza cambiare punti, servizio o statistiche. Uno scatto sposta ogni giocatrice di una zona. Il libero rientra con la titolare se arriva in prima linea.')
                 rotation_steps = st.selectbox('Scatti da correggere', [1, 2, 3, 4, 5], key='rotation_steps_' + mid + str(set_no))
                 left, right = st.columns(2)
@@ -1290,14 +1496,14 @@ def main():
                 groups = [{'header': 'Zona ' + z, 'items': [tokens[court[z]]] if court[z] else []} for z in zones]
                 groups.append({'header': 'Panchina', 'items': [tokens[p['id']] for p in allowed if p['id'] not in court.values()]})
                 styles = """.sortable-component {display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(150px,1.4fr);gap:8px;background:#c72586;padding:15px;border:3px solid white;}
-                .sortable-container {margin:0!important;padding:8px;border:2px solid white;min-height:125px;background:#e4ca9d;}
+                .sortable-container {margin:0!important;padding:8px;border:2px solid white;min-height:85px;background:#e4ca9d;}
                 .sortable-container:nth-child(4){grid-row:2;grid-column:1;}
                 .sortable-container:nth-child(5){grid-row:2;grid-column:2;}
                 .sortable-container:nth-child(6){grid-row:2;grid-column:3;}
                 .sortable-container:nth-child(7){grid-column:4;grid-row:1 / span 2;background:#40b2a8;}
-                .sortable-container-body {min-height:80px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;}
+                .sortable-container-body {min-height:50px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;}
                 .sortable-container-header {color:#073e39;font-size:14px;font-weight:bold;text-align:center;}
-                .sortable-item,.sortable-item:hover{box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:62px;height:62px;border-radius:50%;background:#f5502f;color:white;font-size:22px;font-weight:bold;border:3px solid white;cursor:grab;padding:4px;}
+                .sortable-item,.sortable-item:hover{box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:44px;height:44px;border-radius:50%;background:#f5502f;color:white;font-size:22px;font-weight:bold;border:3px solid white;cursor:grab;padding:4px;}
                 """
                 for lib in [p for p in allowed if p['role'] == 'Libero']:
                     for idx, group in enumerate(groups, 1):
@@ -1391,7 +1597,7 @@ def main():
                     except ImportError:
                         st.image(attack_image(edited_path,new_outcome),use_container_width=True)
                     else:
-                        clicked=streamlit_image_coordinates(attack_image(edited_path,new_outcome),width='stretch',key='edit_attack_component_' + aid,cursor='crosshair')
+                        clicked=streamlit_image_coordinates(attack_image(edited_path,new_outcome),width=click_width,key='edit_attack_component_' + aid,cursor='crosshair')
                         if clicked:
                             event=clicked.get('unix_time',str(clicked));event_key='edit_attack_event_' + aid
                             if st.session_state.get(event_key)!=event:
@@ -1412,7 +1618,7 @@ def main():
                     except ImportError:
                         st.image(reception_photo(st.session_state[reception_edit_key],new_outcome),use_container_width=True)
                     else:
-                        edit_click=streamlit_image_coordinates(reception_photo(st.session_state[reception_edit_key],new_outcome),width='stretch',key='edit_reception_component_' + aid,cursor='crosshair')
+                        edit_click=streamlit_image_coordinates(reception_photo(st.session_state[reception_edit_key],new_outcome),width=click_width,key='edit_reception_component_' + aid,cursor='crosshair')
                         if edit_click:
                             event=edit_click.get('unix_time',str(edit_click))
                             event_key='reception_edit_event_' + aid
@@ -1434,7 +1640,7 @@ def main():
                     except ImportError:
                         st.image(net_image(st.session_state[editing_net_key]),use_container_width=True)
                     else:
-                        edit_click = streamlit_image_coordinates(net_image(st.session_state[editing_net_key]),width='stretch',key='edit_net_component_' + aid,cursor='crosshair')
+                        edit_click = streamlit_image_coordinates(net_image(st.session_state[editing_net_key]),width=click_width,key='edit_net_component_' + aid,cursor='crosshair')
                         if edit_click:
                             event = edit_click.get('unix_time',str(edit_click))
                             event_key = 'edit_net_event_' + aid
