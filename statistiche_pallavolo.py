@@ -548,6 +548,37 @@ def rotate_court(court, direction=1, replacements=None):
                 court[position] = replacements.pop(pid)
 
 
+def correct_court_rotation(match, set_no, direction, steps=1):
+    import copy
+    if direction not in (-1, 1) or not 1 <= int(steps) <= 5:
+        raise ValueError('Scegli da 1 a 5 scatti, in senso orario o antiorario.')
+    court = court_for(match, set_no)
+    links = libero_links(match, set_no)
+    history = match.setdefault('rotation_corrections', {}).setdefault(str(set_no), [])
+    entry = {'before': dict(court), 'links_before': dict(links)}
+    for _ in range(int(steps)):
+        rotate_court(court, direction, links)
+    entry.update(after=dict(court), links_after=dict(links))
+    history.append(copy.deepcopy(entry))
+    del history[:-20]
+
+
+def undo_court_correction(match, set_no):
+    history = match.get('rotation_corrections', {}).get(str(set_no), [])
+    if not history:
+        raise ValueError('Nessuna correzione dei giri da annullare in questo set.')
+    entry = history[-1]
+    court = court_for(match, set_no)
+    links = libero_links(match, set_no)
+    if dict(court) != entry['after'] or dict(links) != entry['links_after']:
+        raise ValueError('La formazione è cambiata dopo la correzione. Usa i pulsanti dei giri per correggere quella attuale.')
+    court.clear()
+    court.update(entry['before'])
+    links.clear()
+    links.update(entry['links_before'])
+    history.pop()
+
+
 def is_winner(skill, outcome):
     return (skill, outcome) in {('Battuta', 'Ace'), ('Attacco', 'Punto'), ('Muro', 'Punto'), ('Altro', 'Punto squadra')}
 
@@ -620,7 +651,7 @@ def apply_live_event(match, action, before=None):
     side = point_side(action['skill'], action['outcome'])
     rotated = side == 'us' and not serving
     action.update(live_win=side == 'us', point_side=side, rotated=rotated,
-                  service_before=serving, live_version=2)
+                  service_before=serving, live_version=2, rotation_direction=-1 if rotated else 0)
     if side:
         action['court_before'] = dict(court_for(match, set_no))
         action['links_before'] = dict(libero_links(match, set_no))
@@ -628,7 +659,7 @@ def apply_live_event(match, action, before=None):
         score[side] += 1
         score['played'] = False
         if rotated:
-            rotate_court(court_for(match, set_no), 1, libero_links(match, set_no))
+            rotate_court(court_for(match, set_no), -1, libero_links(match, set_no))
         match.setdefault('service', {})[str(set_no)] = side == 'us'
         action['court_after'] = dict(court_for(match, set_no))
         action['links_after'] = dict(libero_links(match, set_no))
@@ -650,7 +681,7 @@ def revert_live_event(match, action, restore_service=True):
                 current_links.clear()
                 current_links.update(action['links_before'])
             else:
-                rotate_court(court_for(match, action['set']), -1, libero_links(match, action['set']))
+                rotate_court(court_for(match, action['set']), -action.get('rotation_direction', 1), libero_links(match, action['set']))
         if restore_service and 'service_before' in action:
             match.setdefault('service', {})[str(action['set'])] = action['service_before']
 
@@ -902,7 +933,7 @@ def main():
         if (service_choice == 'Noi in battuta') != serving:
             m['service'][str(set_no)] = service_choice == 'Noi in battuta'
             commit('Stato del servizio aggiornato, senza ruotare.')
-        st.caption('Se siamo già in battuta, il punto vinto NON ruota. Se siamo in ricezione, il punto vinto ruota antiorario e ci porta in battuta. Direzione antioraria mantenuta come richiesto; quella regolamentare è oraria.')
+        st.caption('Se siamo già in battuta, il punto vinto NON ruota. Se siamo in ricezione, il punto vinto ruota in senso ORARIO e ci porta in battuta. Puoi correggere i giri dai comandi sotto il campo.')
         st.markdown("""<style>
         .st-key-court {background:repeating-linear-gradient(90deg,rgba(166,120,65,.05) 0,rgba(166,120,65,.05) 2px,transparent 2px,transparent 38px),#e4ca9d;border:5px solid #fff;outline:10px solid #c72586;border-radius:4px;padding:18px 12px 12px;}
         .st-key-court [data-testid="stButton"] {display:flex;justify-content:center;}
@@ -934,7 +965,7 @@ def main():
             st.session_state.pop('court_dialog', None)
             message = f'{skill}: {outcome} registrato.' + (' Zona corpo: ' + body_zone + '.' if body_zone else '')
             if action['rotated']:
-                message += ' Punto nostro: rotazione antioraria e passaggio in battuta.'
+                message += ' Punto nostro: rotazione oraria e passaggio in battuta.'
             elif side == 'us':
                 message += ' Punto nostro: restiamo in battuta, senza rotazione.'
             elif side == 'them':
@@ -1152,27 +1183,39 @@ def main():
                             st.caption('Zona ' + position + (' · ' + players[pid]['name'] if pid else ' · libera'))
                     if row[0] == '4':
                         st.markdown('<div style="border-top:2px solid white;margin:18px 0"></div>', unsafe_allow_html=True)
-            st.caption('Vista dalla nostra metà campo. Percorso antiorario: 4 → 5 → 6 → 1 → 2 → 3 → 4.')
+            st.caption('Vista dalla nostra metà campo. Rotazione oraria: 2 → 1 → 6 → 5 → 4 → 3 → 2.')
             if st.button('Punto nostro non attribuito', key='unassigned_win_' + mid, use_container_width=True):
                 record_action(None, 'Altro', 'Punto squadra')
             if st.button('Punto avversario non attribuito', key='unassigned_loss_' + mid, use_container_width=True):
                 record_action(None, 'Altro', 'Errore squadra')
             st.caption('Non duplicare punti già registrati tramite un fondamentale. Il punto avversario non attribuito è contato come errore squadra generico.')
-            with st.expander('Correzione manuale della posizione e del punteggio'):
-                st.caption('La rotazione manuale non registra punti né statistiche.')
+            with st.container():
+                st.subheader('Correggi i giri del set')
+                st.caption('Sposta tutta la formazione del set selezionato senza cambiare punti, servizio o statistiche. Uno scatto sposta ogni giocatrice di una zona. Il libero rientra con la titolare se arriva in prima linea.')
+                rotation_steps = st.selectbox('Scatti da correggere', [1, 2, 3, 4, 5], key='rotation_steps_' + mid + str(set_no))
                 left, right = st.columns(2)
                 if left.button('↶ Ruota antiorario', key='manual_ccw_' + mid):
-                    rotate_court(court, 1, links)
-                    commit('Formazione ruotata senza registrare punti.')
+                    correct_court_rotation(m, set_no, 1, rotation_steps)
+                    commit('Giri corretti in senso antiorario; punteggio e servizio invariati.')
                 if right.button('↷ Ruota orario', key='manual_cw_' + mid):
-                    rotate_court(court, -1, links)
-                    commit('Formazione ruotata senza registrare punti.')
-                with st.form('live_score_' + mid + str(set_no)):
-                    us = st.number_input('Punti noi', 0, 100, current_score['us'])
-                    them = st.number_input('Punti avversaria', 0, 100, current_score['them'])
-                    if st.form_submit_button('Correggi tabellone senza ruotare'):
-                        current_score.update(us=int(us), them=int(them), played=False)
-                        commit('Tabellone aggiornato; formazione invariata.')
+                    correct_court_rotation(m, set_no, -1, rotation_steps)
+                    commit('Giri corretti in senso orario; punteggio e servizio invariati.')
+                if st.button('Annulla ultima correzione dei giri', key='undo_rotation_' + mid + str(set_no),
+                             disabled=not m.get('rotation_corrections', {}).get(str(set_no))):
+                    try:
+                        undo_court_correction(m, set_no)
+                    except ValueError as error:
+                        st.warning(str(error))
+                    else:
+                        commit('Ultima correzione dei giri annullata; punteggio e servizio invariati.')
+                with st.expander('Correzione del punteggio'):
+                    with st.form('live_score_' + mid + str(set_no)):
+                        us = st.number_input('Punti noi', 0, 100, current_score['us'])
+                        them = st.number_input('Punti avversaria', 0, 100, current_score['them'])
+                        if st.form_submit_button('Correggi tabellone senza ruotare'):
+                            current_score.update(us=int(us), them=int(them), played=False)
+                            commit('Tabellone aggiornato; formazione invariata.')
+
         with bench:
             st.subheader('Giocatrici da inserire')
             position = st.selectbox('Posizione da occupare / sostituire', ['4', '3', '2', '5', '6', '1'], format_func=lambda x: 'Zona ' + x, key='insert_position_' + mid + str(set_no))
