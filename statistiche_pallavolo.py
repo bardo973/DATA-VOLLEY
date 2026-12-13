@@ -581,6 +581,24 @@ def transcribe_voice_audio(audio_bytes, model):
     return ' '.join(t for t in texts if t).strip()
 
 
+def live_player_statistics(data, match_id):
+    """Statistiche dell'intera partita per atleta, indipendenti dal set in vista."""
+    grouped = {p['id']: [] for p in data['players']}
+    for action in data['actions']:
+        if action['match_id'] == match_id and action.get('player_id') in grouped:
+            grouped[action['player_id']].append(action)
+    return {pid: statistics(actions) for pid, actions in grouped.items()}
+
+
+def live_player_stats_caption(stats):
+    def efficiency(key):
+        value = stats.get(key)
+        return '—' if value is None else f'{value:.1f}%'
+    return ('Ric. ' + efficiency('Efficienza ricezione %') +
+            ' · Att. ' + efficiency('Efficienza attacco %') +
+            ' · Punti ' + str(stats['Punti rilevati']))
+
+
 def band_efficiency_rows(data, match_id, set_no=None):
     actions = [a for a in data['actions'] if a['match_id'] == match_id
                and (set_no is None or a['set'] == set_no)]
@@ -1395,6 +1413,8 @@ def main():
                 st.session_state.pop('voice_saved_token', None)
             st.button('Nuovo comando', key='new_voice_' + mid + str(set_no), on_click=reset_voice_command)
 
+        live_stats = live_player_statistics(data, mid)
+        st.caption('Sotto ogni nome: Ric. = efficienza ricezione, Att. = efficienza attacco, Punti = ace + attacchi punto + muri punto. Valori dell’intera partita, tutti i set; — senza tentativi.')
         field, bench = st.columns([3, 2])
         with field:
             current_score = m['sets'][set_no-1]
@@ -1412,6 +1432,8 @@ def main():
                                 if st.button(circle_text, key=f'circle_{mid}_{set_no}_{position}', help=f"Zona {position}: " + (players[pid]['name'] if pid else 'Posizione vuota'), disabled=pid is None):
                                     clicked_pid = pid
                             st.caption('Zona ' + position + (' · ' + players[pid]['name'] if pid else ' · libera'))
+                            if pid:
+                                st.caption(live_player_stats_caption(live_stats[pid]))
                     if row[0] == '4':
                         st.markdown('<div style="border-top:2px solid white;margin:18px 0"></div>', unsafe_allow_html=True)
             st.caption('Vista dalla nostra metà campo. Rotazione oraria: 2 → 1 → 6 → 5 → 4 → 3 → 2.')
@@ -1464,6 +1486,7 @@ def main():
                                 else:
                                     commit('Giocatrice inserita in zona ' + position + '.')
                         st.caption(p['name'] + (' · Libero' if p['role'] == 'Libero' else ''))
+                        st.caption(live_player_stats_caption(live_stats[p['id']]))
                         if p['id'] in links.values():
                             st.caption('Sostituita dal libero')
             st.caption('Libero azzurro: solo zone 1, 5, 6. Inserisci prima la titolare da sostituire. Quando arriva in prima linea rientra automaticamente la titolare.')
