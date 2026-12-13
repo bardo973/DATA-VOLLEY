@@ -76,7 +76,7 @@ def body_image(selected=None):
 
 
 
-RECEPTION_MARKERS = {'Ace subito': ('#d82525', 'dot'), 'Palla in campo': ('#ffffff', 'dot'), 'Perfetta': ('#1676df', 'dot')}
+RECEPTION_MARKERS = {'Errore / ace subito': ('#d82525', 'dot'), 'Negativa': ('#ffffff', 'dot'), 'Positiva': ('#1676df', 'dot'), 'Perfetta': ('#1676df', 'dot')}
 
 
 def reception_category(action):
@@ -85,9 +85,11 @@ def reception_category(action):
         return None
     outcome = action.get('outcome')
     if outcome == 'Errore (0)':
-        return 'Ace subito'
-    if outcome in ('Positiva (2)', 'Negativa (1)'):
-        return 'Palla in campo'
+        return 'Errore / ace subito'
+    if outcome == 'Negativa (1)':
+        return 'Negativa'
+    if outcome == 'Positiva (2)':
+        return 'Positiva'
     if outcome == 'Perfetta (3)':
         return 'Perfetta'
     return None
@@ -112,7 +114,7 @@ def body_zone_center(zone):
 
 def legacy_reception_map(actions):
     from PIL import Image, ImageDraw, ImageFont
-    canvas = Image.new('RGB', (720, 1290), '#edf8f5')
+    canvas = Image.new('RGB', (720, 1340), '#edf8f5')
     canvas.paste(body_image().resize((720,1100)), (0,0))
     draw = ImageDraw.Draw(canvas)
     font = ImageFont.load_default(size=22)
@@ -126,7 +128,7 @@ def legacy_reception_map(actions):
         if not categories:
             continue
         center = body_zone_center(zone)
-        offsets = [0] if len(categories) == 1 else ([-11,11] if len(categories)==2 else [-18,0,18])
+        offsets = [0] if len(categories) == 1 else ([-11,11] if len(categories)==2 else ([ -18,0,18 ] if len(categories)==3 else [-24,-8,8,24]))
         for category, offset in zip(categories, offsets):
             count = groups[zone,category]
             if any(word in zone for word in ('Braccio', 'Avambraccio', 'Coscia', 'Gamba')):
@@ -188,7 +190,7 @@ def reception_photo(point=None, outcome=None, actions=None):
 def reception_map(actions):
     from PIL import Image, ImageDraw, ImageFont
     image=reception_photo(actions=actions)
-    canvas=Image.new('RGB',(image.width,image.height+170),'#edf8f5')
+    canvas=Image.new('RGB',(image.width,image.height+210),'#edf8f5')
     canvas.paste(image,(0,0))
     draw=ImageDraw.Draw(canvas)
     font=ImageFont.load_default(size=18)
@@ -234,16 +236,16 @@ def net_point_from_click(clicked):
     return None
 
 
-def net_image(point=None, actions=None):
+def net_image(point=None, actions=None, outcome=None):
     from PIL import Image, ImageDraw
     image = Image.open(io.BytesIO(base64.b64decode(NET_PNG))).convert('RGB')
     draw = ImageDraw.Draw(image)
-    marks = [(point, '#ffba47')] if point else []
+    marks = [(point, '#1676df' if outcome in ('Perfetta (3)','Positiva (2)') else ('#d82525' if outcome == 'Errore (0)' else ('#ffffff' if outcome == 'Imprecisa (1)' else '#ffba47')))] if point else []
     if actions:
         for a in actions:
             position = a.get('set_point')
             if position:
-                color = '#1676df' if a['outcome']=='Perfetta (3)' else ('#d82525' if a['outcome']=='Errore (0)' else '#ffffff')
+                color = '#1676df' if a['outcome'] in ('Perfetta (3)','Positiva (2)') else ('#d82525' if a['outcome']=='Errore (0)' else '#ffffff')
                 marks.append((position, color))
     for position, color in marks:
         x,y = round(position['x']*image.width),round(position['y']*image.height)
@@ -921,6 +923,32 @@ def main():
 
     </style>""", unsafe_allow_html=True)
 
+    st.markdown("""<style>
+    .stApp [data-testid="stCaptionContainer"],
+    .stApp [data-testid="stCaptionContainer"] *,
+    .stApp [data-testid="stWidgetLabel"],
+    .stApp [data-testid="stWidgetLabel"] *,
+    .stApp [data-testid="stMetricLabel"],
+    .stApp [data-testid="stMetricLabel"] *,
+    .stApp [data-testid="stMetricValue"],
+    .stApp [data-testid="stMetricValue"] *,
+    .stApp [data-testid="stMarkdownContainer"] p,
+    .stApp [data-testid="stMarkdownContainer"] li,
+    .stApp [data-testid="stMarkdownContainer"] small,
+    .stApp [data-testid="stAlert"] p,
+    [data-testid="stDialog"] [data-testid="stCaptionContainer"] * {
+        color:#000000!important;opacity:1!important;
+        text-shadow:0 1px 2px rgba(255,255,255,.9);
+    }
+    .stApp [data-testid="stCaptionContainer"] {font-weight:600;}
+    .stApp button [data-testid="stMarkdownContainer"] p {
+        color:inherit!important;text-shadow:none!important;
+    }
+    .stApp h1 *,.stApp h2 *,.stApp h3 *,.stApp h4 * {
+        color:#ffe45c!important;text-shadow:0 1px 2px rgba(0,0,0,.7);
+    }
+    </style>""", unsafe_allow_html=True)
+
     try:
         data = load_data()
     except Exception:
@@ -1233,7 +1261,7 @@ def main():
                     st.rerun(scope='fragment')
             elif selected_skill == 'Ricezione':
                 st.write('3. Segna dove è arrivata la palla sulla foto')
-                st.caption('Puoi cliccare su tutta la foto, anche fuori dal corpo. Il pallino è rosso per errore (0), bianco per positiva/negativa e blu per perfetta.')
+                st.caption('Puoi cliccare su tutta la foto, anche fuori dal corpo. Il pallino è blu per positiva o perfetta, bianco per negativa e rosso per errore (0).')
                 try:
                     from streamlit_image_coordinates import streamlit_image_coordinates
                 except ImportError:
@@ -1271,10 +1299,10 @@ def main():
                 try:
                     from streamlit_image_coordinates import streamlit_image_coordinates
                 except ImportError:
-                    st.image(net_image(state.get('set_point')),width=420 if compact else None)
+                    st.image(net_image(state.get('set_point'),outcome=state['outcome']),width=420 if compact else None)
                     st.warning('Aggiorna requirements.txt per attivare il click sulla rete.')
                 else:
-                    clicked = streamlit_image_coordinates(net_image(state.get('set_point')), width=click_width,
+                    clicked = streamlit_image_coordinates(net_image(state.get('set_point'),outcome=state['outcome']), width=click_width,
                         key='setting_net_' + mid + str(set_no) + pid + state['body_nonce'],cursor='crosshair')
                     if clicked:
                         event = clicked.get('unix_time', str(clicked))
@@ -1290,7 +1318,7 @@ def main():
                 if state.get('net_warning'):
                     st.warning(state['net_warning'])
                 if state.get('set_point'):
-                    st.success('Punto dell’alzata selezionato: pallino giallo sulla rete.')
+                    st.success('Punto dell’alzata selezionato: blu per positiva/perfetta, bianco per imprecisa, rosso per errore.')
                 with confirmation_area:
                     left,right = st.columns(2)
                     if left.button('Salva alzata e punto',key='save_setting_point',type='primary',disabled=state.get('set_point') is None,use_container_width=True):
@@ -1661,9 +1689,9 @@ def main():
                     try:
                         from streamlit_image_coordinates import streamlit_image_coordinates
                     except ImportError:
-                        st.image(net_image(st.session_state[editing_net_key]),use_container_width=True)
+                        st.image(net_image(st.session_state[editing_net_key],outcome=new_outcome),use_container_width=True)
                     else:
-                        edit_click = streamlit_image_coordinates(net_image(st.session_state[editing_net_key]),width=click_width,key='edit_net_component_' + aid,cursor='crosshair')
+                        edit_click = streamlit_image_coordinates(net_image(st.session_state[editing_net_key],outcome=new_outcome),width=click_width,key='edit_net_component_' + aid,cursor='crosshair')
                         if edit_click:
                             event = edit_click.get('unix_time',str(edit_click))
                             event_key = 'edit_net_event_' + aid
@@ -1794,7 +1822,7 @@ def main():
                                'fondamentali_completi.csv', 'text/csv', key='all_details_csv_' + page)
         st.caption('Le percentuali sono calcolate sui tentativi del singolo fondamentale nella relativa riga; senza tentativi restano vuote. Le azioni non attribuite a una giocatrice compaiono in una riga separata e sono incluse nel totale squadra.')
         st.subheader('Mappe delle ricezioni · giocatrice per giocatrice')
-        st.caption('Pallino rosso pieno: ace subito / ricezione errore (0). Pallino bianco: ricezione positiva (2) o negativa (1), palla in campo. Pallino blu: ricezione perfetta (3). Gli ace realizzati in battuta non sono inclusi.')
+        st.caption('Pallino blu pieno: ricezione positiva (2) o perfetta (3). Pallino bianco: ricezione negativa (1). Pallino rosso: errore (0) / ace subito. Gli ace realizzati in battuta non sono inclusi.')
         st.caption('Un pallino rappresenta una ricezione nella posizione esatta selezionata sulla foto, anche fuori dal corpo. I punti coincidenti possono sovrapporsi; i conteggi completi sono mostrati sotto. Le vecchie ricezioni senza coordinate su questa foto non vengono collocate automaticamente.')
         map_default = [pid for pid in players if any(a['player_id'] == pid and a['skill']=='Ricezione' for a in actions)]
         map_selection = st.multiselect('Giocatrici da mostrare nelle mappe', [None] + list(players), default=map_default,
@@ -1813,7 +1841,7 @@ def main():
                     total_count = len(pa)
                     no_zone = sum(not a.get('reception_point') for a in pa)
                     counts = Counter(reception_category(a) for a in pa)
-                    st.caption(f"Ricezioni: {total_count} · Rosse: {counts['Ace subito']} · Bianche: {counts['Palla in campo']} · Blu: {counts['Perfetta']} · Senza punto sulla foto: {no_zone}")
+                    st.caption(f"Ricezioni: {total_count} · Rosse: {counts['Errore / ace subito']} · Bianche: {counts['Negativa']} · Blu: {counts['Positiva'] + counts['Perfetta']} · Senza punto sulla foto: {no_zone}")
                     st.download_button('Scarica mappa PNG',png,'mappa_ricezioni_' + ('squadra' if pid is None else str(players[pid]['number']) + '_' + pid[:6]) + '.png','image/png',key='download_body_map_' + page + (pid or 'squadra'))
                     if map_rows:
                         st.dataframe(pd.DataFrame(map_rows),hide_index=True,use_container_width=True)
@@ -1846,7 +1874,7 @@ def main():
             else:
                 setting_pid = st.selectbox('Giocatrice · alzate',setting_players + [None],format_func=lambda x:'Totale squadra' if x is None else label_player(players[x]),key='setting_summary_' + page)
                 setting_actions = [a for a in actions if (setting_pid is None or a['player_id']==setting_pid) and a['skill']=='Palleggio']
-                st.caption('Blu: perfette. Bianco: positive o imprecise. Rosso: errori. Sono posizioni grafiche sulla foto, non misure reali di distanza o altezza.')
+                st.caption('Blu: positive e perfette. Bianco: imprecise / negative. Rosso: errori. Sono posizioni grafiche sulla foto, non misure reali di distanza o altezza.')
                 image = net_image(actions=setting_actions)
                 st.image(image,use_container_width=True)
                 output = io.BytesIO();image.save(output,'PNG')
