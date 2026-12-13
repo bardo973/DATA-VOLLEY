@@ -35,6 +35,158 @@ OUTCOMES = {
 }
 
 
+# Esiti precedenti conservati: cambiano le etichette, non lo storico.
+OUTCOMES['Appoggio'] = ['Perfetta (3)', 'Positiva (2)', 'Negativa (1)', 'Imprecisa (/)', 'Errore (0)']
+for fundamental, additions in {
+    'Ricezione': ['Imprecisa (/)'], 'Palleggio': ['Negativa (1)'],
+    'Battuta': ['Negativa (-)', 'Imprecisa (/)'],
+    'Attacco': ['Negativa (-)'], 'Muro': ['Negativa (-)', 'Imprecisa (/)'],
+    'Difesa': ['Perfetta (3)', 'Imprecisa (/)', 'Errore (0)'],
+}.items():
+    OUTCOMES[fundamental].extend(additions)
+
+
+def outcome_symbol(outcome):
+    if outcome in ('Ace', 'Punto', 'Punto squadra', 'Perfetta (3)'):
+        return '#'
+    if outcome in ('In gioco', 'Tocco utile', 'Positiva', 'Positiva (2)'):
+        return '+'
+    if outcome in ('Negativa', 'Negativa (1)', 'Negativa (-)'):
+        return '-'
+    if outcome in ('Murato', 'Imprecisa (1)', 'Imprecisa (/)'):
+        return '/'
+    return '='
+
+
+def outcome_label(outcome):
+    return outcome_symbol(outcome) + ' · ' + outcome
+
+
+for _fundamental in OUTCOMES:
+    OUTCOMES[_fundamental].sort(key=lambda value: '#+-/='.index(outcome_symbol(value)))
+
+
+def current_rally_actions(actions, match_id, set_no):
+    result = []
+    for action in reversed(actions):
+        if action['match_id'] != match_id or action['set'] != set_no:
+            continue
+        if point_side(action['skill'], action['outcome']) is not None:
+            break
+        result.append(action)
+    return list(reversed(result))
+
+
+def enrich_action_context(actions, action, court):
+    rally = current_rally_actions(actions, action['match_id'], action['set'])
+    action['context_version'] = 1
+    action['from_appoggio'] = any(a['skill'] == 'Appoggio' for a in rally)
+    action['from_imprecise_setting'] = any(a['skill'] == 'Palleggio' and outcome_symbol(a['outcome']) in ('-', '/') for a in rally)
+    pid = action.get('player_id')
+    zone = next((z for z, player in court.items() if player == pid), None) if pid else None
+    if action['skill'] == 'Attacco':
+        action['attack_zone'] = zone
+        if rally and rally[-1]['skill'] == 'Palleggio':
+            setting = rally[-1]
+            action['setting_id'] = setting['id']
+            # La destinazione reale dell'attacco corregge la proposta dell'alzata.
+            setting['target_player_id'] = pid
+            setting['target_zone'] = zone
+    return action
+
+
+def refresh_action_contexts(actions):
+    sequences = {}
+    for action in actions:
+        key = (action['match_id'], action['set'])
+        sequence = sequences.setdefault(key, [])
+        if action.get('context_version') == 1:
+            action['from_appoggio'] = any(a['skill']=='Appoggio' for a in sequence)
+            action['from_imprecise_setting'] = any(a['skill']=='Palleggio' and outcome_symbol(a['outcome']) in ('-','/') for a in sequence)
+        if point_side(action['skill'], action['outcome']) is not None:
+            sequence.clear()
+        else:
+            sequence.append(action)
+
+
+def phase_summary(actions):
+    rows = []
+    for label, field in [('Da appoggio', 'from_appoggio'), ('Da alzata imprecisa / negativa', 'from_imprecise_setting')]:
+        subset = [a for a in actions if a.get(field)]
+        stats = statistics(subset)
+        rows.append({'Origine': label, 'Azioni successive': len(subset),
+                     'Attacchi': stats['Attacchi'], 'Punti rilevati': stats['Punti rilevati'],
+                     'Errori / murati': stats['Errori / attacchi murati'],
+                     'Efficienza attacco %': stats['Efficienza attacco %']})
+    return rows
+
+
+def setting_distribution(actions, players):
+    counts = Counter((a.get('player_id'), a.get('target_zone'), a.get('target_player_id'))
+                     for a in actions if a['skill'] == 'Palleggio')
+    totals = Counter(a.get('player_id') for a in actions if a['skill'] == 'Palleggio')
+    return [{'Palleggiatrice': players.get(pid, {}).get('name', 'Non attribuita'),
+             'Zona destinazione': zone or 'Non indicata',
+             'Giocatrice destinataria': players.get(target, {}).get('name', 'Non indicata'),
+             'Alzate': count, 'Distribuzione %': percent(count, totals[pid])}
+            for (pid, zone, target), count in counts.items()]
+
+
+def close_live_set(match, set_no):
+    if match.get('finished'):
+        raise ValueError('Partita già chiusa. Riaprila prima di correggere i set.')
+    previous = [x for x in match['sets'][:set_no-1] if x['played']]
+    if max(sum(x['us']>x['them'] for x in previous), sum(x['them']>x['us'] for x in previous)) >= 3:
+        raise ValueError('La partita ha già una squadra con tre set vinti: chiudi la partita.')
+    score = match['sets'][set_no-1]
+    target = 15 if set_no == 5 else 25
+    if max(score['us'], score['them']) < target or abs(score['us']-score['them']) < 2:
+        raise ValueError('Per chiudere il set servono almeno ' + str(target) + ' punti e due punti di vantaggio. Correggi prima il tabellone se necessario.')
+    if any(not x['played'] for x in match['sets'][:set_no-1]):
+        raise ValueError('Chiudi prima i set precedenti.')
+    score['played'] = True
+
+
+def close_live_match(match):
+    for i, score in enumerate(match['sets']):
+        if score['played'] and (max(score['us'],score['them']) < (15 if i==4 else 25) or abs(score['us']-score['them'])<2):
+            raise ValueError('Controlla il punteggio dei set conclusi.')
+        if score['played'] and i and not match['sets'][i-1]['played']:
+            raise ValueError('Chiudi i set in ordine.')
+    scores = [x for x in match['sets'] if x['played']]
+    wins = sum(x['us'] > x['them'] for x in scores)
+    losses = sum(x['them'] > x['us'] for x in scores)
+    if max(wins, losses) != 3:
+        raise ValueError('Chiudi i set: la partita termina quando una squadra ne vince tre.')
+    match['finished'] = True
+
+
+def training_suggestions(actions):
+    stats = statistics(actions)
+    rows = []
+    if stats['Ricezioni'] >= 5 and stats['Efficienza ricezione %'] < 30:
+        rows.append({'Priorità': 'Ricezione', 'Dato': str(stats['Efficienza ricezione %']) + '% su ' + str(stats['Ricezioni']) + ' palloni',
+                     'Allenamento': 'Ricezione a tre su servizi in zone 1, 6 e 5: 3 serie da 10 palloni, chiamata prima del contatto e obiettivo nella zona del palleggio. Conta perfette ed errori.'})
+    if stats['Appoggi'] >= 5 and stats['Efficienza appoggio %'] < 40:
+        rows.append({'Priorità':'Appoggio', 'Dato':str(stats['Efficienza appoggio %']) + '% su ' + str(stats['Appoggi']) + ' palloni',
+                     'Allenamento':'Appoggio su free ball e palloni corti/lunghi: 3 serie da 10, spostamento prima del contatto e bersaglio nella zona del palleggiatore. Conta perfetti, positivi ed errori.'})
+    if stats['Attacchi'] >= 5 and stats['Efficienza attacco %'] < 25:
+        rows.append({'Priorità': 'Attacco', 'Dato': str(stats['Efficienza attacco %']) + '% su ' + str(stats['Attacchi']) + ' attacchi',
+                     'Allenamento': 'Attacco da posto 4, 2 e seconda linea: 3 serie da 8 palloni, alternando diagonale, parallela e colpo controllato su palla difficile. Conta punti, errori e murati.'})
+    palleggi = [a for a in actions if a['skill'] == 'Palleggio']
+    if len(palleggi) >= 5 and sum(outcome_symbol(a['outcome']) in ('-', '/', '=') for a in palleggi) / len(palleggi) >= .25:
+        rows.append({'Priorità': 'Precisione alzata', 'Dato': str(len(palleggi)) + ' palleggi rilevati',
+                     'Allenamento': 'Palleggio da ricezioni lontane dalla rete verso bersagli in posto 4, 2 e 6: 3 serie da 10, valutando precisione e scelta della destinataria.'})
+    for phase in phase_summary(actions):
+        if phase['Attacchi'] >= 5 and phase['Efficienza attacco %'] < 25:
+            rows.append({'Priorità': phase['Origine'], 'Dato': str(phase['Attacchi']) + ' attacchi collegati',
+                         'Allenamento': 'Sequenza completa appoggio–alzata–attacco oppure alzata difficile–attacco controllato. 3 serie da 8 sequenze; misura quante terminano senza errore e quante fanno punto.'})
+    if not rows:
+        rows.append({'Priorità': 'Raccogli dati e consolida', 'Dato': str(len(actions)) + ' azioni rilevate',
+                     'Allenamento': 'Continua a registrare almeno 5 tentativi per fondamentale. Intanto allena sequenze ricezione–alzata–attacco e appoggio–alzata–attacco con obiettivi di precisione.'})
+    return rows
+
+
 # Sagoma frontale: destra anatomica = lato sinistro dell’immagine.
 BODY_SHAPES = [
     ('Testa / viso', 'ellipse', (148, 20, 212, 84)),
@@ -86,7 +238,7 @@ def reception_category(action):
     outcome = action.get('outcome')
     if outcome == 'Errore (0)':
         return 'Errore / ace subito'
-    if outcome == 'Negativa (1)':
+    if outcome in ('Negativa (1)','Imprecisa (/)'):
         return 'Negativa'
     if outcome == 'Positiva (2)':
         return 'Positiva'
@@ -240,12 +392,13 @@ def net_image(point=None, actions=None, outcome=None):
     from PIL import Image, ImageDraw
     image = Image.open(io.BytesIO(base64.b64decode(NET_PNG))).convert('RGB')
     draw = ImageDraw.Draw(image)
-    marks = [(point, '#1676df' if outcome in ('Perfetta (3)','Positiva (2)') else ('#d82525' if outcome == 'Errore (0)' else ('#ffffff' if outcome == 'Imprecisa (1)' else '#ffba47')))] if point else []
+    color = '#1676df' if outcome is not None and outcome_symbol(outcome) in ('#','+') else ('#d82525' if outcome is not None and outcome_symbol(outcome)=='=' else ('#ffffff' if outcome is not None else '#ffba47'))
+    marks = [(point, color)] if point else []
     if actions:
         for a in actions:
             position = a.get('set_point')
             if position:
-                color = '#1676df' if a['outcome'] in ('Perfetta (3)','Positiva (2)') else ('#d82525' if a['outcome']=='Errore (0)' else '#ffffff')
+                color = '#1676df' if outcome_symbol(a['outcome']) in ('#','+') else ('#d82525' if outcome_symbol(a['outcome'])=='=' else '#ffffff')
                 marks.append((position, color))
     for position, color in marks:
         x,y = round(position['x']*image.width),round(position['y']*image.height)
@@ -254,7 +407,7 @@ def net_image(point=None, actions=None, outcome=None):
 
 
 
-def attack_start_from_setting(actions, match_id, set_no):
+def attack_start_from_setting(actions, match_id, set_no, attack_zone=None):
     """Lega solo l'alzata immediatamente precedente, nella stessa partita e set."""
     recent = next((a for a in reversed(actions) if a['match_id'] == match_id and a['set'] == set_no), None)
     if not recent or recent['skill'] != 'Palleggio' or recent['outcome'] == 'Errore (0)':
@@ -266,12 +419,12 @@ def attack_start_from_setting(actions, match_id, set_no):
     # posizione lungo la rete, non l'altezza della palla. Sinistra -> alto.
     fraction = (point['x'] - NET_BOUNDS[0]) / (NET_BOUNDS[2] - NET_BOUNDS[0])
     fraction = max(0.0, min(1.0, fraction))
-    return {'start': {'x': 0.5, 'y': (56 + fraction * (399.5 - 56)) / 457},
+    return {'start': {'x': 0.30 if str(attack_zone) in ('1','5','6') else 0.5, 'y': (56 + fraction * (399.5 - 56)) / 457},
             'setting_id': recent['id']}
 
 
 def attack_color(outcome):
-    return '#1676df' if outcome=='Punto' else ('#ffffff' if outcome=='In gioco' else '#d82525')
+    return '#1676df' if outcome=='Punto' else ('#ffffff' if outcome in ('In gioco','Negativa (-)') else '#d82525')
 
 
 def attack_image(path=None, outcome=None, actions=None):
@@ -425,6 +578,7 @@ def load_data():
 
 
 def save_data(data):
+    refresh_action_contexts(data['actions'])
     validate_data(data)
     text = json.dumps(data, ensure_ascii=False, indent=2)
     tmp = DATA_FILE.with_suffix('.tmp')
@@ -447,9 +601,9 @@ def statistics(actions):
     attack_errors = c['Attacco', 'Errore']
     blocked = c['Attacco', 'Murato']
     blocks = c['Muro', 'Punto']
-    errors = c['Palleggio', 'Errore (0)'] + c['Battuta', 'Errore'] + c['Ricezione', 'Errore (0)'] + attack_errors + blocked + c['Muro', 'Errore'] + c['Altro', 'Errore squadra']
+    errors = c['Difesa','Errore (0)'] + c['Appoggio', 'Errore (0)'] + c['Palleggio', 'Errore (0)'] + c['Battuta', 'Errore'] + c['Ricezione', 'Errore (0)'] + attack_errors + blocked + c['Muro', 'Errore'] + c['Altro', 'Errore squadra']
     return {
-        'Azioni': len(actions), 'Punti rilevati': ace + kills + blocks + c['Altro', 'Punto squadra'],
+        'Appoggi': total('Appoggio'), 'Appoggi perfetti': c['Appoggio','Perfetta (3)'], 'Appoggi positivi': c['Appoggio','Positiva (2)'], 'Errori appoggio': c['Appoggio','Errore (0)'], 'Efficienza appoggio %': percent(c['Appoggio','Perfetta (3)'] - c['Appoggio','Errore (0)'],total('Appoggio')), 'Azioni': len(actions), 'Punti rilevati': ace + kills + blocks + c['Altro', 'Punto squadra'],
         'Errori / attacchi murati': errors, 'Battute': serve, 'Ace': ace,
         'Errori battuta': c['Battuta', 'Errore'], 'Ace %': percent(ace, serve),
         'Ricezioni': receive, 'Ricezioni perfette': c['Ricezione', 'Perfetta (3)'],
@@ -464,8 +618,8 @@ def statistics(actions):
         'Attacchi': attack, 'Punti attacco': kills, 'Errori attacco': attack_errors, 'Attacchi murati': blocked,
         'Attacco vincente %': percent(kills, attack), 'Efficienza attacco %': percent(kills - attack_errors - blocked, attack),
         'Azioni muro': block, 'Muri punto': blocks, 'Tocchi utili muro': c['Muro', 'Tocco utile'],
-        'Errori muro': c['Muro', 'Errore'], 'Efficienza muro %': percent(blocks - c['Muro', 'Errore'], block), 'Difese': defense, 'Difese positive': c['Difesa', 'Positiva'],
-        'Difesa positiva %': percent(c['Difesa', 'Positiva'], defense),
+        'Errori muro': c['Muro', 'Errore'], 'Efficienza muro %': percent(blocks - c['Muro', 'Errore'], block), 'Difese': defense, 'Difese perfette':c['Difesa','Perfetta (3)'], 'Errori difesa':c['Difesa','Errore (0)'], 'Difese positive': c['Difesa', 'Positiva'] + c['Difesa','Perfetta (3)'],
+        'Difesa positiva %': percent(c['Difesa', 'Positiva'] + c['Difesa','Perfetta (3)'], defense),
     }
 
 
@@ -490,11 +644,11 @@ def parse_voice_action(text, roster):
     if phrase('punto avversario') or phrase('punto avversaria') or phrase('errore squadra'):
         return {'player_id': None, 'skill': 'Altro', 'outcome': 'Errore squadra'}
     aliases = {'Battuta': ['battuta','servizio','ace'], 'Ricezione': ['ricezione'],
-               'Palleggio': ['palleggio','alzata'], 'Attacco': ['attacco','schiacciata'],
+               'Palleggio': ['palleggio','alzata'], 'Appoggio': ['appoggio'], 'Attacco': ['attacco','schiacciata'],
                'Muro': ['muro'], 'Difesa': ['difesa']}
     skills = [skill for skill, values in aliases.items() if any(phrase(value) for value in values)]
     if len(skills) != 1:
-        raise ValueError('Specifica un solo fondamentale: battuta, ricezione, palleggio, attacco, muro o difesa.')
+        raise ValueError('Specifica un solo fondamentale: battuta, ricezione, appoggio, palleggio, attacco, muro o difesa.')
     skill = skills[0]
     number_words = ['zero','uno','due','tre','quattro','cinque','sei','sette','otto','nove','dieci','undici','dodici','tredici','quattordici','quindici','sedici','diciassette','diciotto','diciannove','venti','ventuno','ventidue','ventitre','ventiquattro','venticinque','ventisei','ventisette','ventotto','ventinove','trenta']
     numbers = [int(w) if w.isdigit() else number_words.index(w) for w in words if w.isdigit() or w in number_words]
@@ -511,11 +665,16 @@ def parse_voice_action(text, roster):
     outcome_aliases = {
         'Battuta': {'Ace':['ace'], 'In gioco':['in gioco','neutra','neutro'], 'Errore':['errore','sbagliata']},
         'Ricezione': {'Perfetta (3)':['perfetta'], 'Positiva (2)':['positiva'], 'Negativa (1)':['negativa'], 'Errore (0)':['errore']},
+        'Appoggio': {'Perfetta (3)':['perfetta','perfetto'], 'Positiva (2)':['positiva','positivo'], 'Negativa (1)':['negativa','negativo'], 'Imprecisa (/)':['imprecisa','impreciso'], 'Errore (0)':['errore']},
         'Palleggio': {'Perfetta (3)':['perfetta','perfetto'], 'Positiva (2)':['positiva','positivo'], 'Imprecisa (1)':['imprecisa','impreciso'], 'Errore (0)':['errore']},
         'Attacco': {'Punto':['punto','vincente'], 'In gioco':['in gioco','neutra','neutro'], 'Errore':['errore','fuori'], 'Murato':['murato','murata']},
         'Muro': {'Punto':['punto','vincente'], 'Tocco utile':['tocco utile','tocco'], 'Errore':['errore']},
         'Difesa': {'Positiva':['positiva'], 'Negativa':['negativa']},
     }
+    for possible in OUTCOMES[skill]:
+        if possible not in outcome_aliases[skill]:
+            bare = normalize_voice(possible).split()[0]
+            outcome_aliases[skill][possible] = [bare]
     outcomes = [outcome for outcome, values in outcome_aliases[skill].items() if any(phrase(value) for value in values)]
     if len(outcomes) != 1:
         raise ValueError('Esito mancante o ambiguo. Specifica: ' + ', '.join(OUTCOMES[skill]) + '.')
@@ -653,7 +812,7 @@ def fundamental_rows(actions, roster, skill, by_player=False, by_set=False, set_
             indicators = {
                 'Battuta': ['Ace %', 'Efficienza battuta %'],
                 'Ricezione': ['Ricezione positiva %', 'Ricezione perfetta %', 'Efficienza ricezione %'],
-                'Palleggio': ['Palleggio perfetto %'],
+                'Palleggio': ['Palleggio perfetto %'], 'Appoggio': ['Efficienza appoggio %'],
                 'Attacco': ['Attacco vincente %', 'Efficienza attacco %'],
                 'Muro': ['Efficienza muro %'],
                 'Difesa': ['Difesa positiva %'],
@@ -790,7 +949,7 @@ def point_side(skill, outcome):
         return 'us'
     if (skill, outcome) in {('Battuta', 'Errore'), ('Ricezione', 'Errore (0)'),
                            ('Attacco', 'Errore'), ('Attacco', 'Murato'),
-                           ('Muro', 'Errore'), ('Palleggio','Errore (0)'), ('Altro', 'Errore squadra')}:
+                           ('Muro', 'Errore'), ('Difesa','Errore (0)'), ('Appoggio','Errore (0)'), ('Palleggio','Errore (0)'), ('Altro', 'Errore squadra')}:
         return 'them'
     return None
 
@@ -1153,7 +1312,32 @@ def main():
             .st-key-court [data-testid="stButton"] button p{font-size:25px;}
             </style>''', unsafe_allow_html=True)
 
+        with st.expander('Chiudi / riapri set e partita', expanded=False):
+            close_left, close_right = st.columns(2)
+            if close_left.button('Chiudi set ' + str(set_no), key='close_set_' + mid + str(set_no), disabled=m['sets'][set_no-1]['played']):
+                try:
+                    close_live_set(m, int(set_no))
+                except ValueError as error:
+                    st.warning(str(error))
+                else:
+                    commit('Set chiuso. Seleziona il prossimo set.')
+            if close_right.button('Chiudi partita', key='close_match_' + mid, disabled=bool(m.get('finished'))):
+                try:
+                    close_live_match(m)
+                except ValueError as error:
+                    st.warning(str(error))
+                else:
+                    commit('Partita chiusa; statistiche conservate.')
+            st.caption('Set ' + str(set_no) + ': ' + ('chiuso' if m['sets'][set_no-1]['played'] else 'aperto') + ' · Partita: ' + ('chiusa' if m.get('finished') else 'aperta'))
+            if st.button('Riapri set e partita per correggere', key='reopen_set_' + mid + str(set_no)):
+                m['sets'][set_no-1]['played'] = False
+                m['finished'] = False
+                commit('Set e partita riaperti; punti e formazione invariati.')
+
         def record_action(pid, skill, outcome, body_zone=None, body_point=None, set_point=None, reception_point=None, attack_path=None):
+            if m.get('finished') or m['sets'][set_no-1]['played']:
+                st.warning('Set o partita chiusi. Riapri prima di registrare altre azioni.')
+                return
             side = point_side(skill, outcome)
             if side:
                 if side == 'us' and any(v is None for v in court.values()):
@@ -1166,6 +1350,11 @@ def main():
                       'skill': skill, 'outcome': outcome,
                       'created': datetime.now().isoformat(timespec='seconds'),
                       'body_zone': body_zone, 'body_point': body_point, 'set_point': set_point, 'reception_point':reception_point,'attack_path':attack_path}
+            state = st.session_state.get('court_dialog', {})
+            if skill == 'Palleggio':
+                action['target_player_id'] = state.get('target_player_id')
+                action['target_zone'] = state.get('target_zone')
+            enrich_action_context(data['actions'], action, court)
             apply_live_event(m, action)
             data['actions'].append(action)
             st.session_state.pop('court_dialog', None)
@@ -1197,9 +1386,10 @@ def main():
                         st.rerun(scope='fragment')
             elif state.get('outcome') is None:
                 st.write('2. Scegli l’esito · ' + selected_skill)
+                st.caption('# perfetto / punto · + positivo · - negativo · / impreciso o murato · = errore')
                 columns = st.columns(2)
                 for i, outcome in enumerate(OUTCOMES[selected_skill]):
-                    if columns[i % 2].button(outcome, key='dialog_result_' + selected_skill + outcome, use_container_width=True, type='primary'):
+                    if columns[i % 2].button(outcome_label(outcome), key='dialog_result_' + selected_skill + outcome, use_container_width=True, type='primary'):
                         state.update(outcome=outcome, body_zone=None, body_point=None, body_nonce=uid(), body_event=None, set_point=None, net_event=None, reception_point=None, reception_event=None, attack_path={}, attack_event=None, attack_revision=0, attack_auto_checked=False, attack_setting_id=None)
                         st.session_state['court_dialog'] = state
                         st.rerun(scope='fragment')
@@ -1209,7 +1399,7 @@ def main():
             elif selected_skill == 'Attacco':
                 trajectory=state.setdefault('attack_path',{})
                 if not state.get('attack_auto_checked'):
-                    automatic = attack_start_from_setting(data['actions'], mid, set_no)
+                    automatic = attack_start_from_setting(data['actions'], mid, set_no, next((z for z, athlete in court.items() if athlete == pid), None))
                     if automatic and not trajectory.get('start'):
                         trajectory['start'] = automatic['start']
                         state['attack_setting_id'] = automatic['setting_id']
@@ -1217,7 +1407,7 @@ def main():
                 st.write('3. Scegli partenza e arrivo della palla')
                 if state.get('attack_setting_id'):
                     st.caption('Partenza ripresa dall’ultima alzata: clicca solo sull’arrivo e conferma in alto. Puoi correggere la partenza scegliendo Partenza.')
-                    st.caption('La posizione lungo la rete è riportata sulla linea centrale del campo: sinistra della foto rete = alto del campo. L’altezza non è una distanza sul campo.')
+                    st.caption('Partenza sulla rete per la prima linea; arretrata nella nostra seconda linea per gli attacchi da posto 1, 6 o 5. La posizione lungo la rete mantiene la direzione dell’alzata; è una convenzione grafica, non una misura reale.')
                 else:
                     st.caption('Nessuna alzata immediatamente precedente con punto: scegli prima partenza e poi arrivo. Conferma in alto. Puoi cliccare anche fuori campo.')
                 st.caption('Blu: punto · Bianco: palla neutra / in gioco · Rosso: errore o attacco murato. La freccia indica l’arrivo.')
@@ -1295,7 +1485,15 @@ def main():
                     st.rerun(scope='fragment')
             elif selected_skill == 'Palleggio':
                 st.write('3. Segna sulla rete dove è finita l’alzata')
-                st.caption('Palleggio · ' + state['outcome'] + '. Clicca sulla rete tra le due bande bianche: il punto può essere spostato cliccando di nuovo.')
+                target_pid = st.selectbox('Giocatrice destinataria dell’alzata', [None] + list(players),
+                    format_func=lambda x: 'Non indicata · collegata al prossimo attacco' if x is None else label_player(players[x]), key='setting_target_' + state['body_nonce'])
+                default_zone = next((z for z, athlete in court.items() if athlete == target_pid), None) if target_pid else None
+                zones = [None, '1','2','3','4','5','6']
+                target_zone = st.selectbox('Zona di destinazione dell’alzata', zones, index=zones.index(default_zone),
+                    format_func=lambda x: 'Non indicata' if x is None else 'Posto ' + x, key='setting_zone_' + state['body_nonce'] + str(target_pid))
+                state.update(target_player_id=target_pid, target_zone=target_zone)
+
+                st.caption('Palleggio · ' + outcome_label(state['outcome']) + '. Clicca sulla rete tra le due bande bianche: il punto può essere spostato cliccando di nuovo.')
                 try:
                     from streamlit_image_coordinates import streamlit_image_coordinates
                 except ImportError:
@@ -1329,44 +1527,9 @@ def main():
                     state.update(outcome=None,set_point=None)
                     st.rerun(scope='fragment')
             else:
-                st.write('3. Dove è arrivata la palla?')
-                st.caption(selected_skill + ' · ' + state['outcome'])
-                st.caption('Sagoma frontale della persona colpita. Destra e sinistra sono anatomiche, non quelle di chi guarda. Puoi omettere la zona se non pertinente.')
-                try:
-                    from streamlit_image_coordinates import streamlit_image_coordinates
-                except ImportError:
-                    st.image(body_image(state.get('body_zone')), width=280)
-                    st.info('Per cliccare sulla sagoma aggiorna requirements.txt. Puoi intanto scegliere la zona dal menu.')
-                else:
-                    clicked = streamlit_image_coordinates(body_image(state.get('body_zone')), width=200 if compact else 280,
-                                                          key='body_click_' + mid + str(set_no) + pid + state['body_nonce'],
-                                                          cursor='crosshair')
-                    if clicked and isinstance(clicked, dict):
-                        event = clicked.get('unix_time', str(clicked))
-                        if state.get('body_event') != event:
-                            state['body_event'] = event
-                            zone = body_zone_at(clicked.get('x', -1), clicked.get('y', -1), clicked.get('width', 280), clicked.get('height', 550 * 280 / 360))
-                            state['body_zone'] = zone
-                            state['body_point'] = {'x': clicked['x'] / clicked.get('width', 280), 'y': clicked['y'] / clicked.get('height', 550 * 280 / 360)} if zone else None
-                            st.session_state['court_dialog'] = state
-                            st.rerun(scope='fragment')
-                zone_options = [None] + BODY_ZONES
-                selected_zone = st.selectbox('Zona del corpo (puoi correggerla anche qui)', zone_options,
-                    index=zone_options.index(state.get('body_zone')),
-                    format_func=lambda z: 'Non indicata / non pertinente' if z is None else z,
-                    key='body_zone_menu_' + pid + state['body_nonce'] + str(state.get('body_zone')))
-                if selected_zone != state.get('body_zone'):
-                    state.update(body_zone=selected_zone, body_point=None)
-                    st.rerun(scope='fragment')
-                if state.get('body_zone'):
-                    st.success('Zona selezionata: ' + state['body_zone'])
-                else:
-                    st.caption('Clicca sulla sagoma oppure salva senza indicare una zona.')
+                st.caption(selected_skill + ' · ' + outcome_label(state['outcome']))
                 with confirmation_area:
-                    left, right = st.columns(2)
-                    if left.button('Salva azione e zona', key='save_body_action', type='primary', use_container_width=True):
-                        record_action(pid, selected_skill, state['outcome'], state.get('body_zone'), state.get('body_point'))
-                    if right.button('Salva senza zona', key='save_without_body', use_container_width=True):
+                    if st.button('Conferma fondamentale', key='save_without_body', type='primary', use_container_width=True):
                         record_action(pid, selected_skill, state['outcome'])
                 if st.button('← Cambia esito'):
                     state.update(outcome=None, body_zone=None, body_point=None)
@@ -1614,7 +1777,7 @@ def main():
             if not visible:
                 st.info('Nessuna azione in questo set.')
             else:
-                rows = [{'Ora': a['created'][11:19], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': a['outcome'], 'Zona corpo': a.get('body_zone') or 'Non indicata', 'Traiettoria attacco':'Segnata' if a.get('attack_path') else 'Non indicata', 'Pallino ricezione':'Segnato' if a.get('reception_point') else 'Non indicato', 'Punto alzata': 'Segnato' if a.get('set_point') else 'Non indicato'} for a in reversed(visible)]
+                rows = [{'Ora': a['created'][11:19], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': outcome_label(a['outcome']), 'Zona corpo': a.get('body_zone') or 'Non indicata', 'Traiettoria attacco':'Segnata' if a.get('attack_path') else 'Non indicata', 'Pallino ricezione':'Segnato' if a.get('reception_point') else 'Non indicato', 'Punto alzata': 'Segnato' if a.get('set_point') else 'Non indicato'} for a in reversed(visible)]
                 st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
                 aids = {a['id']: a for a in visible}
                 def action_label(x):
@@ -1624,7 +1787,7 @@ def main():
                 a = aids[aid]
                 new_skill = st.selectbox('Fondamentale corretto', list(OUTCOMES), index=list(OUTCOMES).index(a['skill']), key='correct_skill_' + aid)
                 options = OUTCOMES[new_skill]
-                new_outcome = st.selectbox('Esito corretto', options, index=options.index(a['outcome']) if a['outcome'] in options else 0, key='correct_outcome_' + aid + new_skill)
+                new_outcome = st.selectbox('Esito corretto', options, format_func=outcome_label, index=options.index(a['outcome']) if a['outcome'] in options else 0, key='correct_outcome_' + aid + new_skill)
                 new_pid = None
                 if new_skill != 'Altro':
                     if not players:
@@ -1634,8 +1797,9 @@ def main():
                     new_pid = st.selectbox('Giocatrice corretta', all_pids, index=all_pids.index(a['player_id']) if a['player_id'] in all_pids else 0, format_func=lambda x: label_player(players[x]), key='correct_player_' + aid)
                 new_set = st.number_input('Set corretto', 1, 5, a['set'], key='correct_set_' + aid)
                 body_options = [None] + BODY_ZONES
-                corrected_body = st.selectbox('Zona del corpo corretta', body_options, index=body_options.index(a.get('body_zone')),
-                    format_func=lambda z: z or 'Non indicata / non pertinente', key='correct_body_' + aid)
+                corrected_body = a.get('body_zone')
+                if new_skill == 'Ricezione':
+                    corrected_body = st.selectbox('Zona del corpo corretta', body_options, index=body_options.index(a.get('body_zone')), format_func=lambda z: z or 'Non indicata', key='correct_body_' + aid)
                 correction_area = st.container()
                 attack_edit_key='attack_edit_' + aid
                 if new_skill=='Attacco':
@@ -1682,6 +1846,17 @@ def main():
                     if st.button('Rimuovi pallino ricezione',key='clear_reception_' + aid):
                         st.session_state[reception_edit_key]=None
                         st.rerun()
+                corrected_target = a.get('target_player_id')
+                corrected_zone = a.get('target_zone')
+                if new_skill == 'Palleggio':
+                    destination_players = [None] + list(players)
+                    corrected_target = st.selectbox('Destinataria corretta dell’alzata', destination_players,
+                        index=destination_players.index(corrected_target) if corrected_target in destination_players else 0,
+                        format_func=lambda x:'Non indicata' if x is None else label_player(players[x]), key='edit_target_' + aid)
+                    destination_zones = [None,'1','2','3','4','5','6']
+                    corrected_zone = st.selectbox('Zona corretta dell’alzata', destination_zones,
+                        index=destination_zones.index(corrected_zone) if corrected_zone in destination_zones else 0,
+                        format_func=lambda x:'Non indicata' if x is None else 'Posto ' + x, key='edit_target_zone_' + aid)
                 editing_net_key = 'edit_net_point_' + aid
                 if new_skill == 'Palleggio':
                     st.session_state.setdefault(editing_net_key,copy.deepcopy(a.get('set_point')))
@@ -1715,6 +1890,8 @@ def main():
                         a['attack_path']=copy.deepcopy(edited_attack) if edited_attack else None
                         a['reception_point']=st.session_state.get(reception_edit_key) if new_skill=='Ricezione' else None
                         a['set_point'] = st.session_state.get(editing_net_key) if new_skill == 'Palleggio' else None
+                        a['target_player_id'] = corrected_target if new_skill == 'Palleggio' else None
+                        a['target_zone'] = corrected_zone if new_skill == 'Palleggio' else None
 
                         if corrected_body != a.get('body_zone'):
                             a['body_point'] = None
@@ -1777,6 +1954,10 @@ def main():
         chosen = set(selection or matches.keys())
         set_filter = st.selectbox('Filtra per set', ['Tutti', 1, 2, 3, 4, 5], key='analysis_set_' + page)
         actions = [a for a in data['actions'] if a['match_id'] in chosen and (set_filter == 'Tutti' or a['set'] == set_filter)]
+        phase_filter = st.selectbox('Filtra per origine delle azioni', ['Tutte le azioni', 'Da appoggio', 'Da alzata imprecisa / negativa'], key='phase_filter_' + page)
+        if phase_filter != 'Tutte le azioni':
+            phase_field = 'from_appoggio' if phase_filter == 'Da appoggio' else 'from_imprecise_setting'
+            actions = [a for a in actions if a.get(phase_field)]
         totals = statistics(actions)
         cols = st.columns(4)
         for col, key in zip(cols, ['Punti rilevati', 'Ace', 'Muri punto', 'Errori / attacchi murati']):
@@ -1791,6 +1972,36 @@ def main():
             st.subheader('Riepilogo individuale')
             st.dataframe(pd.DataFrame(rows)[summary_keys], hide_index=True, use_container_width=True)
             st.download_button('Esporta statistiche individuali CSV', csv_bytes(rows), 'statistiche_giocatrici.csv', 'text/csv')
+        st.subheader('Origine delle azioni · appoggio e alzata difficile')
+        st.caption('Il filtro origine in alto si applica anche a tutti i fondamentali, alle giocatrici e ai set. Contesto registrato nelle nuove azioni dello stesso scambio: il collegamento si interrompe a ogni punto. Le vecchie azioni prive di contesto non vengono attribuite automaticamente. I gruppi possono sovrapporsi; non sommarli.')
+        phase_rows = phase_summary(actions)
+        st.dataframe(pd.DataFrame(phase_rows), hide_index=True, use_container_width=True)
+        phase_player_rows = []
+        for athlete in data['players']:
+            for row in phase_summary([a for a in actions if a.get('player_id') == athlete['id']]):
+                phase_player_rows.append({'Giocatrice': athlete['name'], **row})
+        if phase_player_rows:
+            st.dataframe(pd.DataFrame(phase_player_rows), hide_index=True, use_container_width=True)
+            st.download_button('Esporta azioni per origine e giocatrice CSV',csv_bytes(phase_player_rows),'azioni_per_origine.csv','text/csv',key='phase_export_' + page)
+        st.subheader('Distribuzione palleggi · zone e destinatarie')
+        distribution = setting_distribution(actions, players)
+        if distribution:
+            st.dataframe(pd.DataFrame(distribution), hide_index=True, use_container_width=True)
+            st.download_button('Esporta distribuzione CSV',csv_bytes(distribution),'distribuzione_palleggi.csv','text/csv',key='distribution_export_' + page)
+            st.markdown('**Distribuzione per zona**')
+            zone_frame = pd.DataFrame(distribution).groupby(['Palleggiatrice','Zona destinazione'],as_index=False,dropna=False)['Alzate'].sum()
+            zone_frame['Distribuzione %'] = (100 * zone_frame['Alzate'] / zone_frame.groupby('Palleggiatrice')['Alzate'].transform('sum')).round(1)
+            st.dataframe(zone_frame,hide_index=True,use_container_width=True)
+            st.markdown('**Distribuzione per giocatrice destinataria**')
+            player_frame = pd.DataFrame(distribution).groupby(['Palleggiatrice','Giocatrice destinataria'],as_index=False,dropna=False)['Alzate'].sum()
+            player_frame['Distribuzione %'] = (100 * player_frame['Alzate'] / player_frame.groupby('Palleggiatrice')['Alzate'].transform('sum')).round(1)
+            st.dataframe(player_frame,hide_index=True,use_container_width=True)
+
+        else:
+            st.info('Registra i palleggi e le destinazioni oppure il successivo attacco nello stesso scambio.')
+        with st.expander('Cosa allenare per migliorare'):
+            st.caption('Suggerimenti orientativi dai dati rilevati, non diagnosi. Soglie operative: almeno 5 tentativi; ricezione sotto 30%, attacco sotto 25%, almeno 25% alzate difficili. Adatta volumi e recuperi a età, livello e carico; interrompi in caso di dolore.')
+            st.dataframe(pd.DataFrame(training_suggestions(actions)),hide_index=True,use_container_width=True)
         st.subheader('Fondamentali · squadra, giocatrici e set')
         st.caption('Ogni fondamentale mostra tutti gli esiti: conteggi, percentuali e indicatori specifici. Le quattro tabelle rispettano le partite e il set selezionati in alto. Se scegli più partite, Set 1 somma i primi set delle partite selezionate, e così via. Le righe a zero non indicano necessariamente che la giocatrice abbia giocato.')
         detail_skill = st.selectbox('Fondamentale da analizzare', list(OUTCOMES), key='detail_skill_' + page)
@@ -1860,7 +2071,7 @@ def main():
                 st.info('Registra gli attacchi con partenza e arrivo per vedere il riepilogo.')
             else:
                 attack_pid=st.selectbox('Giocatrice · traiettorie',attack_players + [None],format_func=lambda x:'Totale squadra' if x is None else label_player(players[x]),key='attack_summary_' + page)
-                attack_outcomes=st.multiselect('Esiti attacco da visualizzare',OUTCOMES['Attacco'],key='attack_outcomes_' + page)
+                attack_outcomes=st.multiselect('Esiti attacco da visualizzare',OUTCOMES['Attacco'],format_func=outcome_label,key='attack_outcomes_' + page)
                 attacks=[a for a in actions if (attack_pid is None or a['player_id']==attack_pid) and a['skill']=='Attacco' and (not attack_outcomes or a['outcome'] in attack_outcomes)]
                 st.caption('Blu: punto · Bianco: in gioco · Rosso: errore / murato. Le frecce collegano partenza e arrivo; le coordinate sono grafiche, non distanze reali.')
                 image=attack_image(actions=attacks);st.image(image,use_container_width=True)
@@ -1885,8 +2096,8 @@ def main():
             body_players = [None] + list(players)
             body_player = st.selectbox('Filtra per giocatrice che ha eseguito l’azione', body_players,
                                       format_func=lambda x: 'Tutte le giocatrici' if x is None else label_player(players[x]), key='body_summary_player_' + page)
-            body_skills = st.multiselect('Filtra fondamentali per le zone corpo', list(OUTCOMES), key='body_summary_skills_' + page)
-            body_actions = [a for a in actions if (body_player is None or a['player_id'] == body_player) and (not body_skills or a['skill'] in body_skills)]
+            body_skills = st.multiselect('Filtra fondamentali per le zone corpo', ['Ricezione'], key='body_summary_skills_' + page)
+            body_actions = [a for a in actions if a['skill']=='Ricezione' and (body_player is None or a['player_id'] == body_player) and (not body_skills or a['skill'] in body_skills)]
             counts = Counter(a['body_zone'] for a in body_actions if a.get('body_zone'))
             if counts:
                 body_rows = [{'Zona del corpo': zone, 'Azioni': count} for zone, count in counts.most_common()]
@@ -1916,7 +2127,7 @@ def main():
                     aa = [a for a in actions if a['match_id'] == m['id'] and (trend_player is None or a['player_id'] == trend_player)]
                     trend.append({'Partita': label_match(m) + ' · ' + m['id'][:6], trend_metric: statistics(aa)[trend_metric]})
                 st.line_chart(pd.DataFrame(trend).set_index('Partita'))
-            raw = [{'Data partita': matches[a['match_id']]['date'], 'Avversaria': matches[a['match_id']]['opponent'], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': a['outcome'], 'Zona corpo': a.get('body_zone') or 'Non indicata', 'Punto corpo X': (a.get('body_point') or {}).get('x', ''), 'Punto corpo Y': (a.get('body_point') or {}).get('y', ''), 'Attacco partenza X':((a.get('attack_path') or {}).get('start') or {}).get('x',''), 'Attacco partenza Y':((a.get('attack_path') or {}).get('start') or {}).get('y',''), 'Attacco arrivo X':((a.get('attack_path') or {}).get('end') or {}).get('x',''), 'Attacco arrivo Y':((a.get('attack_path') or {}).get('end') or {}).get('y',''), 'Ricezione foto X':(a.get('reception_point') or {}).get('x',''), 'Ricezione foto Y':(a.get('reception_point') or {}).get('y',''), 'Alzata X':(a.get('set_point') or {}).get('x',''), 'Alzata Y':(a.get('set_point') or {}).get('y',''), 'Registrata': a['created']} for a in actions]
+            raw = [{'Data partita': matches[a['match_id']]['date'], 'Avversaria': matches[a['match_id']]['opponent'], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': outcome_label(a['outcome']), 'Zona corpo': a.get('body_zone') or 'Non indicata', 'Punto corpo X': (a.get('body_point') or {}).get('x', ''), 'Punto corpo Y': (a.get('body_point') or {}).get('y', ''), 'Da appoggio':a.get('from_appoggio',False), 'Da alzata imprecisa':a.get('from_imprecise_setting',False), 'Destinataria alzata':players.get(a.get('target_player_id'),{}).get('name',''), 'Zona alzata':a.get('target_zone') or '', 'Posto attacco':a.get('attack_zone') or '', 'Attacco partenza X':((a.get('attack_path') or {}).get('start') or {}).get('x',''), 'Attacco partenza Y':((a.get('attack_path') or {}).get('start') or {}).get('y',''), 'Attacco arrivo X':((a.get('attack_path') or {}).get('end') or {}).get('x',''), 'Attacco arrivo Y':((a.get('attack_path') or {}).get('end') or {}).get('y',''), 'Ricezione foto X':(a.get('reception_point') or {}).get('x',''), 'Ricezione foto Y':(a.get('reception_point') or {}).get('y',''), 'Alzata X':(a.get('set_point') or {}).get('x',''), 'Alzata Y':(a.get('set_point') or {}).get('y',''), 'Registrata': a['created']} for a in actions]
             if raw:
                 st.download_button('Esporta registro azioni CSV', csv_bytes(raw), 'registro_azioni.csv', 'text/csv')
         with st.expander('Come si leggono le statistiche'):
