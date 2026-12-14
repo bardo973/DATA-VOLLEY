@@ -1054,6 +1054,65 @@ def revert_live_event(match, action, restore_service=True):
             match.setdefault('service', {})[str(action['set'])] = action['service_before']
 
 
+def setting_quality_rows(actions, players):
+    """Conteggi per simbolo, senza cambiare gli esiti salvati."""
+    groups = {}
+    for action in actions:
+        if action['skill'] == 'Palleggio':
+            groups.setdefault(action.get('player_id'), []).append(action)
+    rows = []
+    for pid, subset in groups.items():
+        counts = Counter(outcome_symbol(a['outcome']) for a in subset)
+        rows.append({'Palleggiatrice': players.get(pid, {}).get('name', 'Non attribuita'),
+                     'Alzate': len(subset), '# Perfette': counts['#'], '+ Positive': counts['+'],
+                     '- Negative': counts['-'], '/ Imprecise': counts['/'], '= Errori': counts['='],
+                     'Perfette %': percent(counts['#'], len(subset)),
+                     'Positive + perfette %': percent(counts['#'] + counts['+'], len(subset)),
+                     'Errori %': percent(counts['='], len(subset)),
+                     'Senza punto sulla rete': sum(not a.get('set_point') for a in subset)})
+    return rows
+
+
+def live_detail_summary(actions, players, match_id, set_no, compact):
+    import streamlit as st
+    with st.expander('Direzioni attacco · sagoma ricezioni · statistiche palleggio', expanded=False):
+        scope = st.radio('Periodo delle mappe live', ['Set corrente', 'Intera partita'], horizontal=True,
+                         key='live_detail_scope_' + match_id)
+        pid = st.selectbox('Giocatrice nelle mappe live', [None] + list(players),
+                           format_func=lambda x: 'Totale squadra' if x is None else players[x]['name'],
+                           key='live_detail_player_' + match_id)
+        selected = [a for a in actions if a['match_id'] == match_id
+                    and (scope == 'Intera partita' or a['set'] == set_no)
+                    and (pid is None or a.get('player_id') == pid)]
+        attack_tab, reception_tab, setting_tab = st.tabs(['Direzioni attacco', 'Ricezioni e pallini', 'Palleggio'])
+        with attack_tab:
+            attacks = [a for a in selected if a['skill'] == 'Attacco']
+            st.image(attack_image(actions=attacks), width=320 if compact else None)
+            st.caption('Blu: punto · Bianco: in gioco / negativo · Rosso: errore / murato. Freccia dalla partenza all’arrivo; coordinate grafiche, non distanze reali.')
+            st.caption(f"Attacchi: {len(attacks)} · Senza traiettoria completa: {sum(not (a.get('attack_path', {}).get('start') and a.get('attack_path', {}).get('end')) for a in attacks)}")
+        with reception_tab:
+            receptions = [a for a in selected if a['skill'] == 'Ricezione']
+            png, rows = reception_map(receptions)
+            st.image(png, width=260 if compact else None)
+            st.caption('Blu: positiva / perfetta · Bianco: negativa / imprecisa · Rosso: errore / ace subito. Le ricezioni senza coordinate non vengono collocate arbitrariamente.')
+            st.caption(f"Ricezioni: {len(receptions)} · Senza pallino: {sum(not a.get('reception_point') for a in receptions)}")
+            if rows:
+                st.dataframe(rows, hide_index=True, use_container_width=True)
+        with setting_tab:
+            settings = [a for a in selected if a['skill'] == 'Palleggio']
+            st.image(net_image(actions=settings), width=320 if compact else None)
+            st.caption('Blu: positiva / perfetta · Bianco: negativa / imprecisa · Rosso: errore. Percentuali sui palleggi della singola giocatrice, inclusi quelli senza punto.')
+            if settings:
+                quality = setting_quality_rows(settings, players)
+                st.markdown('**Qualità del palleggio**')
+                st.dataframe(quality, hide_index=True, use_container_width=True)
+                st.markdown('**Distribuzione per zona e destinataria**')
+                st.dataframe(setting_distribution(settings, players), hide_index=True, use_container_width=True)
+                st.download_button('Esporta qualità palleggio CSV', csv_bytes(quality), 'qualita_palleggio.csv', 'text/csv', key='live_quality_csv_' + match_id)
+            else:
+                st.info('Nessun palleggio nel periodo selezionato. Registra anche gli esiti senza coordinate: entrano comunque nelle statistiche.')
+
+
 def main():
     import streamlit as st
     import pandas as pd
@@ -1337,10 +1396,10 @@ def main():
         mid = st.selectbox('Partita', [m['id'] for m in sorted_matches], format_func=lambda x: label_match(matches[x]), key='live_match')
         set_no = st.radio('Set dell’azione', range(1, 6), horizontal=True, key='live_set_' + mid)
         m = matches[mid]
+        capture_details = st.toggle('Direzioni attacco, pallini ricezione e punto del palleggio', value=True, key='live_capture_details_restored')
+        st.caption('Dettagli attivi: dopo l’esito compare campo, foto o rete. L’ultimo click salva subito; puoi anche saltare il dettaglio. Disattiva solo per rilevare gli esiti senza coordinate.')
         with st.expander('Opzioni rilevazione rapida', expanded=False):
-            capture_details = st.toggle('Rileva anche pallino, alzata e traiettoria', value=False, key='live_capture_details')
             show_point_popup = st.toggle('Apri riepilogo bande dopo ogni punto', value=False, key='live_show_point_popup')
-            st.caption('Di base basta scegliere l’esito: salvataggio immediato, senza conferma. Con i dettagli attivi l’ultimo click sulla foto/rete/campo salva automaticamente; puoi saltare il dettaglio.')
         court = court_for(m, set_no)
         active = [p for p in data['players'] if p['active']]
         links = libero_links(m, set_no)
@@ -1998,6 +2057,8 @@ def main():
                 st.caption('Ricezione = (perfette − errori) / ricezioni × 100. Attacco = (punti − errori − murati) / attacchi × 100. Senza tentativi: —. Le efficienze possono essere negative.')
             show_band_point(pending_point)
 
+        live_detail_summary(data['actions'], players, mid, int(set_no), compact)
+
     elif page == 'Assistente statistiche':
         st.header('Assistente statistiche · cosa migliorare')
         st.caption('Analisi automatica offline basata su regole e statistiche reali. Non è un’IA generativa e non richiede Internet né chiavi API. Le soglie sono orientative, non giudizi sul valore delle giocatrici.')
@@ -2093,6 +2154,14 @@ def main():
         if phase_player_rows:
             st.dataframe(pd.DataFrame(phase_player_rows), hide_index=True, use_container_width=True)
             st.download_button('Esporta azioni per origine e giocatrice CSV',csv_bytes(phase_player_rows),'azioni_per_origine.csv','text/csv',key='phase_export_' + page)
+        st.subheader('Qualità del palleggio · esiti e percentuali')
+        quality = setting_quality_rows(actions, players)
+        if quality:
+            st.dataframe(quality, hide_index=True, use_container_width=True)
+            st.download_button('Esporta qualità del palleggio CSV', csv_bytes(quality), 'qualita_palleggio.csv', 'text/csv', key='quality_csv_' + page)
+        else:
+            st.info('Nessun palleggio nei filtri selezionati.')
+        st.caption('Conteggi separati #, +, -, /, =. Percentuali sui tentativi della palleggiatrice, compresi gli esiti senza coordinate.')
         st.subheader('Distribuzione palleggi · zone e destinatarie')
         distribution = setting_distribution(actions, players)
         if distribution:
