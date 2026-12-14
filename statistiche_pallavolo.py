@@ -623,6 +623,62 @@ def statistics(actions):
     }
 
 
+def local_coach_report(actions, players, minimum=10):
+    """Analisi locale trasparente: soglie orientative, non modello generativo."""
+    minimum = max(5, int(minimum))
+    specs = [
+        ('Ricezione', 'Efficienza ricezione %', 30, 'Ricevi con appoggi stabili e chiama il pallone in anticipo; cerca la zona della palleggiatrice.', '3 serie da 10 ricezioni su servizi alternati in 1, 6 e 5.'),
+        ('Battuta', 'Efficienza battuta %', 0, 'Privilegia continuità e bersaglio prima di aumentare la forza; mantieni costante il lancio.', '3 serie da 10 servizi verso due zone scelte, contando ace ed errori.'),
+        ('Attacco', 'Efficienza attacco %', 25, 'Su alzata difficile scegli un colpo controllato; alterna parallela e diagonale invece di forzare sempre.', '3 serie da 8 attacchi con alzate variabili: conta punti, errori e murati.'),
+        ('Muro', 'Efficienza muro %', 0, 'Cura lettura dell’alzata, tempo di salto e chiusura delle mani con la compagna.', '3 serie da 8 sequenze muro–difesa; conta punti, tocchi utili ed errori.'),
+        ('Appoggio', 'Efficienza appoggio %', 40, 'Muoviti prima del contatto e porta la free ball verso un bersaglio ripetibile.', '3 serie da 10 free ball corte e lunghe verso la zona del palleggio.'),
+        ('Palleggio', None, 25, 'Arriva sotto la palla con piedi stabili e scegli una destinazione sostenibile anche lontano dalla rete.', '3 serie da 10 alzate da posizioni diverse verso posto 4 e 2.'),
+        ('Difesa', 'Difesa positiva %', 50, 'Lavora su posizione di partenza e lettura del braccio; controlla la palla verso il centro del campo.', '3 serie da 10 difese su attacchi alternati, contando le palle rigiocabili.'),
+    ]
+    concerns, strengths, scarce = [], [], []
+    def evaluate(subset, athlete=None):
+        stats = statistics(subset)
+        for skill, metric, target, advice, drill in specs:
+            attempts = [a for a in subset if a['skill'] == skill]
+            n = len(attempts)
+            if n < minimum:
+                if athlete is None:
+                    scarce.append(f'{skill}: {n}/{minimum} tentativi')
+                continue
+            difficult = sum(outcome_symbol(a['outcome']) in ('-', '/', '=') for a in attempts)
+            error_n = sum(outcome_symbol(a['outcome']) == '=' or a['outcome'] == 'Murato' for a in attempts)
+            error_rate = percent(error_n, n)
+            value = percent(difficult, n) if skill == 'Palleggio' else stats[metric]
+            deficit = value - target if skill == 'Palleggio' else target - value
+            # Error rate adds a separate risk signal even with a nonnegative efficiency.
+            critical = deficit > 0 or error_rate >= 20
+            label = 'Alzate difficili %' if skill == 'Palleggio' else metric
+            row = {'Ambito': athlete or 'Squadra', 'Fondamentale': skill, 'Tentativi': n,
+                   'Indicatore': label, 'Valore %': value, 'Errori / murati': error_n,
+                   'Errori %': error_rate, 'Consiglio': advice, 'Esercizio': drill,
+                   'Obiettivo': (f'Alzate difficili sotto {target}%' if skill == 'Palleggio' else f'{metric} almeno {target}%') + '; errori sotto 20%',
+                   'Affidabilità': 'Indicativa' if n < 30 else 'Campione più ampio'}
+            if critical:
+                row['Priorità'] = 'Alta' if error_rate >= 30 or deficit >= 20 else 'Media'
+                row['_rank'] = max(deficit, 0) + error_rate
+                concerns.append(row)
+            elif athlete is None:
+                strengths.append(f'{skill}: {label} {value}% su {n} tentativi; errori {error_rate}%.')
+    evaluate(actions)
+    for pid, player in players.items():
+        subset = [a for a in actions if a.get('player_id') == pid]
+        if subset:
+            evaluate(subset, player['name'])
+    concerns.sort(key=lambda r: (r['Priorità'] != 'Alta', r['Ambito'] != 'Squadra', -r['_rank']))
+    for row in concerns:
+        row.pop('_rank', None)
+    phases = []
+    for row in phase_summary(actions):
+        if row['Attacchi'] >= minimum and row['Efficienza attacco %'] < 25:
+            phases.append(f"{row['Origine']}: efficienza attacco {row['Efficienza attacco %']}% su {row['Attacchi']} attacchi. Lavora sulla sequenza completa, non solo sull’ultimo colpo.")
+    return {'priorities': concerns, 'strengths': strengths, 'scarce': scarce, 'phases': phases}
+
+
 def normalize_voice(text):
     import re, unicodedata
     text = ''.join(c for c in unicodedata.normalize('NFKD', str(text).lower()) if not unicodedata.combining(c))
@@ -1004,21 +1060,27 @@ def main():
 
     st.set_page_config(page_title='Volley Statistiche', page_icon='🏐', layout='wide')
     compact = st.sidebar.toggle('Grafica compatta', value=True, key='compact_layout')
-    click_width = 420 if compact else 'stretch'
+    click_width = 320 if compact else 'stretch'
     if compact:
         st.markdown("""<style>
-        .stMainBlockContainer,.block-container{padding-top:1rem!important;padding-bottom:1rem!important;}
-        .stApp h1{font-size:1.65rem!important;margin:.25rem 0!important;}
-        .stApp h2{font-size:1.35rem!important;margin:.2rem 0!important;}
-        .stApp h3{font-size:1.1rem!important;margin:.15rem 0!important;}
-        .stApp p,.stApp label{font-size:.9rem;}
-        .stApp [data-testid="stVerticalBlock"]{gap:.45rem;}
+        .stMainBlockContainer,.block-container{padding-top:.45rem!important;padding-bottom:.55rem!important;padding-left:1rem!important;padding-right:1rem!important;}
+        .stApp h1{font-size:1.35rem!important;margin:.25rem 0!important;}
+        .stApp h2{font-size:1.15rem!important;margin:.2rem 0!important;}
+        .stApp h3{font-size:1rem!important;margin:.15rem 0!important;}
+        .stApp p,.stApp label{font-size:.82rem;}
+        .stApp [data-testid="stVerticalBlock"]{gap:.25rem;}
         .stApp [data-testid="stMetric"]{padding:5px!important;}
-        .stApp [data-testid="stMetricValue"]{font-size:1.45rem!important;}
+        .stApp [data-testid="stMetricValue"]{font-size:1.2rem!important;}
         .stApp [data-testid="stAlert"]{padding:.35rem .6rem!important;}
         .stApp h1,.stApp h2,.stApp h3{padding:.3em .65em!important;}
-        .stApp [data-testid="stButton"] button{min-height:2rem;padding:.2rem .55rem;}
-        .stDialog [data-testid="stVerticalBlock"]{gap:.35rem;}
+        .stApp [data-testid="stButton"] button{min-height:1.8rem;padding:.1rem .4rem;font-size:.82rem;}
+        .stDialog [data-testid="stVerticalBlock"]{gap:.25rem;}
+        [data-testid="stDialog"] [data-testid="stVerticalBlock"]{gap:.25rem!important;}
+        [data-testid="stDialog"] h3{font-size:1rem!important;margin:.1rem!important;}
+        [data-testid="stDialog"] p,[data-testid="stDialog"] label{font-size:.82rem!important;}
+        [data-testid="stCaptionContainer"]{font-size:.76rem!important;}
+        [data-testid="stHorizontalBlock"]{gap:.6rem!important;}
+        [data-testid="stSidebar"] [data-testid="stVerticalBlock"]{gap:.3rem!important;}
         </style>""", unsafe_allow_html=True)
 
     static_dir = APP_DIR / 'static'
@@ -1120,7 +1182,10 @@ def main():
         except Exception:
             st.error('Salvataggio non riuscito. Controlla di avere il permesso di scrivere nella cartella dell’app. I dati precedenti restano sul disco.')
             st.stop()
-        st.session_state['flash'] = message
+        if message:
+            st.session_state['flash'] = message
+        else:
+            st.session_state.pop('flash', None)
         if point_popup is not None:
             st.session_state['band_point_popup'] = point_popup
         st.rerun()
@@ -1156,7 +1221,7 @@ def main():
     st.caption('Solo partite · statistiche individuali e di squadra · salvataggio locale')
     if 'flash' in st.session_state:
         st.success(st.session_state.pop('flash'))
-    page = st.sidebar.radio('Sezioni', ['Panoramica', 'Rosa', 'Partite', 'Rilevazione live', 'Analisi e confronti', 'Backup e impostazioni'])
+    page = st.sidebar.radio('Sezioni', ['Panoramica', 'Rosa', 'Partite', 'Rilevazione live', 'Analisi e confronti', 'Assistente statistiche', 'Backup e impostazioni'])
     st.sidebar.info(data['team'])
     st.sidebar.caption('Nessuna sezione allenamenti. Non sono richieste chiavi API.')
 
@@ -1272,6 +1337,10 @@ def main():
         mid = st.selectbox('Partita', [m['id'] for m in sorted_matches], format_func=lambda x: label_match(matches[x]), key='live_match')
         set_no = st.radio('Set dell’azione', range(1, 6), horizontal=True, key='live_set_' + mid)
         m = matches[mid]
+        with st.expander('Opzioni rilevazione rapida', expanded=False):
+            capture_details = st.toggle('Rileva anche pallino, alzata e traiettoria', value=False, key='live_capture_details')
+            show_point_popup = st.toggle('Apri riepilogo bande dopo ogni punto', value=False, key='live_show_point_popup')
+            st.caption('Di base basta scegliere l’esito: salvataggio immediato, senza conferma. Con i dettagli attivi l’ultimo click sulla foto/rete/campo salva automaticamente; puoi saltare il dettaglio.')
         court = court_for(m, set_no)
         active = [p for p in data['players'] if p['active']]
         links = libero_links(m, set_no)
@@ -1286,7 +1355,7 @@ def main():
             commit('Libero rimosso dalla prima linea. Controlla e completa la formazione.')
         serving = service_for(m, set_no)
         service_label = 'Noi in battuta' if serving else 'Noi in ricezione'
-        st.info('Servizio attuale: ' + service_label)
+        st.caption('Servizio attuale: ' + service_label)
         service_choice = st.radio('Chi serve prima della prossima azione?', ['Noi in ricezione', 'Noi in battuta'], index=1 if serving else 0, horizontal=True, key='service_choice_' + mid + str(set_no) + str(serving))
         if (service_choice == 'Noi in battuta') != serving:
             m['service'][str(set_no)] = service_choice == 'Noi in battuta'
@@ -1295,11 +1364,11 @@ def main():
         st.markdown("""<style>
         .st-key-court {background:repeating-linear-gradient(90deg,rgba(166,120,65,.05) 0,rgba(166,120,65,.05) 2px,transparent 2px,transparent 38px),#e4ca9d;border:5px solid #fff;outline:10px solid #c72586;border-radius:4px;padding:8px 8px 6px;}
         .st-key-court [data-testid="stButton"] {display:flex;justify-content:center;}
-        .st-key-court [data-testid="stButton"] button {border-radius:50%;width:48px;height:48px;min-height:48px;background:#f5502f;color:white;border:4px solid white;box-shadow:0 2px 5px #0c6e65;}
+        .st-key-court [data-testid="stButton"] button {border-radius:50%;width:40px;height:40px;min-height:40px;background:#f5502f;color:white;border:4px solid white;box-shadow:0 2px 5px #0c6e65;}
         .st-key-court [class*="st-key-libero_"] button {background:#79dbff !important;color:#102c46 !important;}
-        .st-key-bench_circle button {border-radius:50%;width:44px;height:44px;background:#f5502f;color:white;border:3px solid white;}
+        .st-key-bench_circle button {border-radius:50%;width:38px;height:38px;background:#f5502f;color:white;border:3px solid white;}
         .st-key-bench_circle [class*="st-key-libero_"] button {background:#79dbff !important;color:#102c46 !important;}
-        .st-key-court [data-testid="stButton"] button p {font-size:18px;font-weight:800;}
+        .st-key-court [data-testid="stButton"] button p {font-size:16px;font-weight:800;}
         .st-key-court [data-testid="stButton"] button:hover {background:#dd3d23;color:white;border-color:#ffe068;}
         .st-key-court [data-testid="stCaptionContainer"] {text-align:center;color:#073e39;}
         @media(max-width:600px){.st-key-court [data-testid="stButton"] button{width:44px;height:44px;min-height:44px;}}
@@ -1368,15 +1437,13 @@ def main():
             popup = {'match_id': mid, 'set': int(set_no), 'action_id': action['id'],
                      'side': side, 'score_us': m['sets'][set_no-1]['us'],
                      'score_them': m['sets'][set_no-1]['them']} if side else None
-            commit(message, point_popup=popup)
+            commit('', point_popup=popup if show_point_popup else None)
 
         @st.dialog('Registra il fondamentale')
         def action_window(pid):
             st.subheader(label_player(players[pid]))
             state = st.session_state.get('court_dialog', {})
             selected_skill = state.get('skill')
-            if selected_skill is not None and state.get('outcome') is not None:
-                confirmation_area = st.container()
             if selected_skill is None:
                 st.write('1. Scegli il fondamentale')
                 columns = st.columns(2)
@@ -1392,6 +1459,9 @@ def main():
                     if columns[i % 2].button(outcome_label(outcome), key='dialog_result_' + selected_skill + outcome, use_container_width=True, type='primary'):
                         state.update(outcome=outcome, body_zone=None, body_point=None, body_nonce=uid(), body_event=None, set_point=None, net_event=None, reception_point=None, reception_event=None, attack_path={}, attack_event=None, attack_revision=0, attack_auto_checked=False, attack_setting_id=None)
                         st.session_state['court_dialog'] = state
+                        if not capture_details or selected_skill not in ('Attacco', 'Ricezione', 'Palleggio'):
+                            record_action(pid, selected_skill, outcome)
+                            return
                         st.rerun(scope='fragment')
                 if st.button('← Torna ai fondamentali'):
                     state.update(skill=None, outcome=None)
@@ -1406,10 +1476,10 @@ def main():
                     state['attack_auto_checked'] = True
                 st.write('3. Scegli partenza e arrivo della palla')
                 if state.get('attack_setting_id'):
-                    st.caption('Partenza ripresa dall’ultima alzata: clicca solo sull’arrivo e conferma in alto. Puoi correggere la partenza scegliendo Partenza.')
+                    st.caption('Partenza ripresa dall’ultima alzata: clicca sull’arrivo per salvare subito. Per correggere la partenza scegli Partenza prima dell’arrivo.')
                     st.caption('Partenza sulla rete per la prima linea; arretrata nella nostra seconda linea per gli attacchi da posto 1, 6 o 5. La posizione lungo la rete mantiene la direzione dell’alzata; è una convenzione grafica, non una misura reale.')
                 else:
-                    st.caption('Nessuna alzata immediatamente precedente con punto: scegli prima partenza e poi arrivo. Conferma in alto. Puoi cliccare anche fuori campo.')
+                    st.caption('Nessuna alzata immediatamente precedente con punto: scegli partenza e arrivo: il secondo punto salva subito. Puoi cliccare anche fuori campo.')
                 st.caption('Blu: punto · Bianco: palla neutra / in gioco · Rosso: errore o attacco murato. La freccia indica l’arrivo.')
                 positions=['Partenza','Arrivo']
                 default=0 if not trajectory.get('start') else 1
@@ -1417,7 +1487,7 @@ def main():
                 try:
                     from streamlit_image_coordinates import streamlit_image_coordinates
                 except ImportError:
-                    st.image(attack_image(trajectory,state['outcome']),width=420 if compact else None)
+                    st.image(attack_image(trajectory,state['outcome']),width=320 if compact else None)
                     st.warning('Aggiorna requirements.txt per attivare il click sul campo.')
                 else:
                     clicked=streamlit_image_coordinates(attack_image(trajectory,state['outcome']),width=click_width,key='attack_click_' + state['body_nonce'],cursor='crosshair')
@@ -1428,21 +1498,18 @@ def main():
                             point=reception_point_from_click(clicked)
                             if point:
                                 trajectory['start' if target=='Partenza' else 'end']=point
+                                if trajectory.get('start') and trajectory.get('end'):
+                                    record_action(pid, selected_skill, state['outcome'], attack_path=copy.deepcopy(trajectory))
+                                    return
                                 if target=='Partenza':
                                     state['attack_revision']=state.get('attack_revision',0)+1
                                 st.rerun(scope='fragment')
-                if trajectory.get('start') and trajectory.get('end'):
-                    st.success('Traiettoria completa: partenza e arrivo collegati.')
-                elif trajectory.get('start'):
-                    st.info('Partenza selezionata. Ora clicca sul punto di arrivo.')
+                if trajectory.get('start'):
+                    st.caption('Partenza selezionata: clicca l’arrivo per registrare.')
                 elif trajectory.get('end'):
-                    st.info('Arrivo selezionato. Imposta anche la partenza.')
-                with confirmation_area:
-                    left,right=st.columns(2)
-                    if left.button('Salva attacco e traiettoria',key='save_attack_path',type='primary',disabled=not(trajectory.get('start') and trajectory.get('end')),use_container_width=True):
-                        record_action(pid,selected_skill,state['outcome'],attack_path=copy.deepcopy(trajectory))
-                    if right.button('Salva senza traiettoria',key='save_attack_without_path',use_container_width=True):
-                        record_action(pid,selected_skill,state['outcome'])
+                    st.caption('Arrivo selezionato: clicca la partenza per registrare.')
+                if st.button('Salta traiettoria e registra', key='save_attack_without_path', use_container_width=True):
+                    record_action(pid, selected_skill, state['outcome'])
                 if st.button('Azzera i due punti',key='reset_attack_path'):
                     state.update(attack_path={},attack_revision=state.get('attack_revision',0)+1,attack_setting_id=None,attack_auto_checked=True)
                     st.rerun(scope='fragment')
@@ -1450,15 +1517,19 @@ def main():
                     state.update(outcome=None,attack_path={})
                     st.rerun(scope='fragment')
             elif selected_skill == 'Ricezione':
-                st.write('3. Segna dove è arrivata la palla sulla foto')
+                st.write('3. Clicca dove è arrivata la palla: salvataggio automatico')
+                regions=[None]+BODY_ZONES
+                region=st.selectbox('Zona del corpo (facoltativa)',regions,index=regions.index(state.get('body_zone')),
+                    format_func=lambda z:z or 'Non indicata',key='reception_region_' + state['body_nonce'])
+                state['body_zone']=region
                 st.caption('Puoi cliccare su tutta la foto, anche fuori dal corpo. Il pallino è blu per positiva o perfetta, bianco per negativa e rosso per errore (0).')
                 try:
                     from streamlit_image_coordinates import streamlit_image_coordinates
                 except ImportError:
-                    st.image(reception_photo(state.get('reception_point'),state['outcome']),width=340 if compact else None)
+                    st.image(reception_photo(state.get('reception_point'),state['outcome']),width=260 if compact else None)
                     st.warning('Aggiorna requirements.txt per attivare il click sulla foto.')
                 else:
-                    click=streamlit_image_coordinates(reception_photo(state.get('reception_point'),state['outcome']),width=340 if compact else 'stretch',
+                    click=streamlit_image_coordinates(reception_photo(state.get('reception_point'),state['outcome']),width=260 if compact else 'stretch',
                         key='reception_photo_' + mid + str(set_no) + pid + state['body_nonce'],cursor='crosshair')
                     if click:
                         event=click.get('unix_time',str(click))
@@ -1467,19 +1538,10 @@ def main():
                             position=reception_point_from_click(click)
                             if position:
                                 state['reception_point']=position
-                                st.rerun(scope='fragment')
-                regions=[None]+BODY_ZONES
-                region=st.selectbox('Zona del corpo (facoltativa)',regions,index=regions.index(state.get('body_zone')),
-                    format_func=lambda z:z or 'Non indicata',key='reception_region_' + state['body_nonce'])
-                state['body_zone']=region
-                if state.get('reception_point'):
-                    st.success('Pallino selezionato. Clicca di nuovo per spostarlo.')
-                with confirmation_area:
-                    left,right=st.columns(2)
-                    if left.button('Salva ricezione e pallino',key='save_reception_point',type='primary',disabled=state.get('reception_point') is None,use_container_width=True):
-                        record_action(pid,selected_skill,state['outcome'],body_zone=state.get('body_zone'),reception_point=state['reception_point'])
-                    if right.button('Salva senza pallino',key='save_reception_without_point',use_container_width=True):
-                        record_action(pid,selected_skill,state['outcome'],body_zone=state.get('body_zone'))
+                                record_action(pid, selected_skill, state['outcome'], body_zone=state.get('body_zone'), reception_point=position)
+                                return
+                if st.button('Salta pallino e registra', key='save_reception_without_point', use_container_width=True):
+                    record_action(pid, selected_skill, state['outcome'], body_zone=state.get('body_zone'))
                 if st.button('← Cambia esito',key='back_reception_result'):
                     state.update(outcome=None,reception_point=None)
                     st.rerun(scope='fragment')
@@ -1493,11 +1555,11 @@ def main():
                     format_func=lambda x: 'Non indicata' if x is None else 'Posto ' + x, key='setting_zone_' + state['body_nonce'] + str(target_pid))
                 state.update(target_player_id=target_pid, target_zone=target_zone)
 
-                st.caption('Palleggio · ' + outcome_label(state['outcome']) + '. Clicca sulla rete tra le due bande bianche: il punto può essere spostato cliccando di nuovo.')
+                st.caption('Palleggio · ' + outcome_label(state['outcome']) + '. Clicca sulla rete tra le due bande bianche: il click valido registra subito l’alzata.')
                 try:
                     from streamlit_image_coordinates import streamlit_image_coordinates
                 except ImportError:
-                    st.image(net_image(state.get('set_point'),outcome=state['outcome']),width=420 if compact else None)
+                    st.image(net_image(state.get('set_point'),outcome=state['outcome']),width=320 if compact else None)
                     st.warning('Aggiorna requirements.txt per attivare il click sulla rete.')
                 else:
                     clicked = streamlit_image_coordinates(net_image(state.get('set_point'),outcome=state['outcome']), width=click_width,
@@ -1510,30 +1572,21 @@ def main():
                             if position:
                                 state['set_point'] = position
                                 state['net_warning'] = None
+                                record_action(pid, selected_skill, state['outcome'], set_point=position)
+                                return
                             else:
                                 state['net_warning'] = 'Clicca sulla rete, non sui pali o sul pavimento.'
                             st.rerun(scope='fragment')
                 if state.get('net_warning'):
                     st.warning(state['net_warning'])
-                if state.get('set_point'):
-                    st.success('Punto dell’alzata selezionato: blu per positiva/perfetta, bianco per imprecisa, rosso per errore.')
-                with confirmation_area:
-                    left,right = st.columns(2)
-                    if left.button('Salva alzata e punto',key='save_setting_point',type='primary',disabled=state.get('set_point') is None,use_container_width=True):
-                        record_action(pid,selected_skill,state['outcome'],set_point=state['set_point'])
-                    if right.button('Salva senza punto',key='save_setting_without_point',use_container_width=True):
-                        record_action(pid,selected_skill,state['outcome'])
+                if st.button('Salta punto e registra', key='save_setting_without_point', use_container_width=True):
+                    record_action(pid, selected_skill, state['outcome'])
                 if st.button('← Cambia esito',key='back_setting_result'):
                     state.update(outcome=None,set_point=None)
                     st.rerun(scope='fragment')
             else:
-                st.caption(selected_skill + ' · ' + outcome_label(state['outcome']))
-                with confirmation_area:
-                    if st.button('Conferma fondamentale', key='save_without_body', type='primary', use_container_width=True):
-                        record_action(pid, selected_skill, state['outcome'])
-                if st.button('← Cambia esito'):
-                    state.update(outcome=None, body_zone=None, body_point=None)
-                    st.rerun(scope='fragment')
+                record_action(pid, selected_skill, state['outcome'])
+                return
             st.caption('I punti nostri ruotano solo se eravamo in ricezione. Gli errori punto assegnano un punto avversario e ci portano in ricezione. Le difese negative non assegnano automaticamente un punto.')
 
         with st.expander('🎙️ Inserimento vocale · una frase per azione'):
@@ -1612,7 +1665,7 @@ def main():
             st.subheader(f"Set {set_no} · Noi {current_score['us']} – {current_score['them']} Avversaria")
             clicked_pid = None
             with st.container(key='court'):
-                st.markdown('<div style="border-bottom:6px double #fff;text-align:center;font-weight:bold;color:#073e39;padding-bottom:8px;margin-bottom:14px">RETE · AVVERSARIA</div>', unsafe_allow_html=True)
+                st.markdown('<div style="border-bottom:6px double #fff;text-align:center;font-weight:bold;color:#073e39;padding-bottom:4px;margin-bottom:6px">RETE · AVVERSARIA</div>', unsafe_allow_html=True)
                 for row in [('4', '3', '2'), ('5', '6', '1')]:
                     columns = st.columns(3)
                     for column, position in zip(columns, row):
@@ -1626,7 +1679,7 @@ def main():
                             if pid:
                                 st.caption(live_player_stats_caption(live_stats[pid]))
                     if row[0] == '4':
-                        st.markdown('<div style="border-top:2px solid white;margin:18px 0"></div>', unsafe_allow_html=True)
+                        st.markdown('<div style="border-top:2px solid white;margin:8px 0"></div>', unsafe_allow_html=True)
             st.caption('Vista dalla nostra metà campo. Rotazione oraria: 2 → 1 → 6 → 5 → 4 → 3 → 2.')
             if st.button('Punto nostro non attribuito', key='unassigned_win_' + mid, use_container_width=True):
                 record_action(None, 'Altro', 'Punto squadra')
@@ -1922,7 +1975,7 @@ def main():
                     commit('Azione eliminata.')
 
         pending_point = st.session_state.pop('band_point_popup', None)
-        if pending_point and not clicked_pid and pending_point['match_id'] in matches:
+        if show_point_popup and pending_point and not clicked_pid and pending_point['match_id'] in matches:
             @st.dialog('Efficienza delle bande dopo il punto', width='large')
             def show_band_point(payload):
                 current_match = matches[payload['match_id']]
@@ -1944,6 +1997,63 @@ def main():
                         st.info('Nessuna banda presente nella rosa: assegna il ruolo Banda alle giocatrici interessate.')
                 st.caption('Ricezione = (perfette − errori) / ricezioni × 100. Attacco = (punti − errori − murati) / attacchi × 100. Senza tentativi: —. Le efficienze possono essere negative.')
             show_band_point(pending_point)
+
+    elif page == 'Assistente statistiche':
+        st.header('Assistente statistiche · cosa migliorare')
+        st.caption('Analisi automatica offline basata su regole e statistiche reali. Non è un’IA generativa e non richiede Internet né chiavi API. Le soglie sono orientative, non giudizi sul valore delle giocatrici.')
+        if not matches:
+            st.info('Crea una partita e registra le prime azioni per ottenere consigli.')
+            return
+        left, right = st.columns(2)
+        selection = left.multiselect('Partite da leggere (vuoto = tutte)', [m['id'] for m in sorted_matches], format_func=lambda x: label_match(matches[x]), key='coach_matches')
+        set_filter = right.selectbox('Set da leggere', ['Tutti', 1, 2, 3, 4, 5], key='coach_set')
+        focus = st.selectbox('Ambito', [None] + list(players), format_func=lambda pid: 'Squadra e tutte le giocatrici' if pid is None else label_player(players[pid]), key='coach_player')
+        minimum = st.slider('Minimo tentativi per formulare un consiglio', 5, 30, 10, key='coach_minimum')
+        chosen = set(selection or matches.keys())
+        actions = [a for a in data['actions'] if a['match_id'] in chosen and (set_filter == 'Tutti' or a['set'] == set_filter) and (focus is None or a.get('player_id') == focus)]
+        if not actions:
+            st.info('Nessuna azione nei filtri selezionati. Cambia i filtri o continua la rilevazione.')
+            return
+        report = local_coach_report(actions, {} if focus else players, minimum)
+        scope = players[focus]['name'] if focus else 'Squadra'
+        if focus:
+            for row in report['priorities']:
+                row['Ambito'] = scope
+        stats = statistics(actions)
+        cols = st.columns(3)
+        cols[0].metric('Azioni lette', len(actions))
+        cols[1].metric('Punti rilevati', stats['Punti rilevati'])
+        cols[2].metric('Errori / murati', stats['Errori / attacchi murati'])
+        st.subheader('Priorità e consigli pratici')
+        if report['priorities']:
+            for i, row in enumerate(report['priorities'][:3], 1):
+                st.markdown(f"**{i}. {row['Ambito']} · {row['Fondamentale']} · priorità {row['Priorità'].lower()}**")
+                st.write(f"{row['Indicatore']}: {row['Valore %']}% su {row['Tentativi']} tentativi; errori/murati {row['Errori / murati']} ({row['Errori %']}%).")
+                st.write(row['Consiglio'])
+                st.caption('Esercizio: ' + row['Esercizio'] + ' Obiettivo di riferimento: ' + row['Obiettivo'] + '.')
+            with st.expander('Tutti i consigli · squadra e individuali'):
+                st.dataframe(pd.DataFrame(report['priorities']), hide_index=True, use_container_width=True)
+        else:
+            st.info('Nei fondamentali con abbastanza tentativi non emergono criticità rispetto alle soglie scelte. Non significa assenza di problemi: valuta anche qualità della rilevazione e osservazioni in campo.')
+        if report['strengths']:
+            with st.expander('Punti di forza da mantenere'):
+                for item in report['strengths']:
+                    st.write(item)
+        if report['phases']:
+            with st.expander('Sequenze di gioco da migliorare', expanded=True):
+                for item in report['phases']:
+                    st.write(item)
+        if report['scarce']:
+            st.caption('Campione insufficiente, nessun giudizio: ' + ' · '.join(report['scarce']))
+        with st.expander('Come leggere i consigli e le formule'):
+            st.write('Ricezione e appoggio: (perfette − errori) / tentativi. Battuta e muro: (punti − errori) / tentativi. Attacco: (punti − errori − murati) / tentativi. Difesa: positive / tentativi. Tutti i valori sono percentuali; le efficienze possono essere negative.')
+            st.write('Soglie di riferimento: ricezione 30%, appoggio 40%, attacco 25%, battuta e muro 0%, difesa positiva 50%; alzate difficili sotto 25%. Errori almeno 20% attivano un consiglio. Priorità alta: errori almeno 30% oppure scostamento di almeno 20 punti percentuali. Il minimo tentativi è regolabile.')
+            st.caption('I risultati descrivono soltanto azioni registrate: non misurano minuti giocati, avversarie o difficoltà del pallone. Nei campioni inferiori a 30 tentativi il giudizio è particolarmente provvisorio. Le sequenze senza contesto storico non vengono inventate. Adatta esercizi e carico a età, livello e condizioni fisiche.')
+        text_lines = [f'ASSISTENTE STATISTICHE — {scope}', f'Azioni: {len(actions)} · Minimo tentativi: {minimum}', 'Analisi locale a regole, non IA generativa.', '']
+        for row in report['priorities']:
+            text_lines.extend([f"{row['Ambito']} — {row['Fondamentale']} — {row['Priorità']}", f"{row['Indicatore']}: {row['Valore %']}% su {row['Tentativi']} tentativi; errori {row['Errori %']}%", row['Consiglio'], row['Esercizio'], row['Obiettivo'], ''])
+        text_lines.extend(report['strengths'] + report['phases'] + report['scarce'])
+        st.download_button('Scarica rapporto consigli TXT', '\n'.join(text_lines).encode('utf-8'), 'consigli_statistiche.txt', 'text/plain', key='coach_export')
 
     elif page in ('Panoramica', 'Analisi e confronti'):
         st.header('Panoramica della squadra' if page == 'Panoramica' else 'Analisi e confronti')
