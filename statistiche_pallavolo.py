@@ -1131,6 +1131,8 @@ SKILL_METRIC = {'Battuta': 'Efficienza battuta %', 'Ricezione': 'Efficienza rice
                 'Difesa': 'Difesa positiva %'}
 WHEEL_SKILLS = ['Battuta', 'Attacco', 'Muro', 'Difesa', 'Appoggio', 'Ricezione', 'Palleggio']
 WHEEL_SECTOR = 360.0 / len(WHEEL_SKILLS)
+WHEEL_OUTER = 322.0
+WHEEL_INNER = 88.0
 SKILL_VOTE_OUTCOME = {
     'Battuta': {'++': 'Ace', '+': 'In gioco', '/': 'Imprecisa (/)', '-': 'Negativa (-)', '--': 'Errore'},
     'Ricezione': {'++': 'Perfetta (3)', '+': 'Positiva (2)', '/': 'Imprecisa (/)', '-': 'Negativa (1)', '--': 'Errore (0)'},
@@ -1202,15 +1204,29 @@ def _font(size, bold=True):
              '/usr/share/fonts/TTF/', 'C:/Windows/Fonts/', 'C:/WINNT/Fonts/',
              '/System/Library/Fonts/Supplemental/', '/Library/Fonts/']
     alt = ['arialbd.ttf', 'Arial Bold.ttf', 'Arial.ttf', 'Helvetica.ttc', 'HelveticaBold.ttf']
-    for root in roots:
-        for name in names + alt:
+    extra = []
+    try:
+        import matplotlib
+        extra.append(os.path.join(os.path.dirname(matplotlib.__file__), 'mpl-data', 'fonts', 'ttf') + os.sep)
+    except Exception:
+        pass
+    try:
+        import PIL
+        extra.append(os.path.join(os.path.dirname(PIL.__file__), 'fonts') + os.sep)
+    except Exception:
+        pass
+    for root in list(roots) + extra:
+        for name in names + alt + ['DejaVuSans.ttf', 'Arial.ttf']:
             path = os.path.join(root, name)
             if os.path.exists(path):
                 try:
-                    return ImageFont.truetype(path, size)
+                    return ImageFont.truetype(path, int(size))
                 except Exception:
                     pass
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=int(size))
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def _rotated_text(text, font, fill, stroke=None, stroke_width=0):
@@ -1231,7 +1247,7 @@ def wheel_image(number=None, surname=''):
     img = Image.new('RGBA', (S * SS, S * SS), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     c = S / 2 * SS
-    outer, inner = 404 * SS, 110 * SS
+    outer, inner = WHEEL_OUTER * SS, WHEEL_INNER * SS
     step = (outer - inner) / 5
     for i, vote in enumerate(VOTES):
         radius = outer - step * i
@@ -1246,26 +1262,16 @@ def wheel_image(number=None, surname=''):
     for i in range(6):
         radius = outer - step * i
         draw.ellipse((c - radius, c - radius, c + radius, c + radius), outline='#0a3a35', width=3 * SS)
-    label_font = _font(25 * SS)
-    probe = ImageDraw.Draw(Image.new('RGBA', (8, 8)))
+    label_font = _font(27 * SS)
     for k, skill in enumerate(WHEEL_SKILLS):
         angle = math.radians(-90 + WHEEL_SECTOR * k + WHEEL_SECTOR / 2)
-        text = skill.upper()
-        box = probe.textbbox((0, 0), text, font=label_font)
-        tw, th = box[2] - box[0], box[3] - box[1]
-        width = int(tw + 34 * SS)
-        height = int(th + 20 * SS)
-        layer = Image.new('RGBA', (width, height), (0, 0, 0, 0))
-        drawing = ImageDraw.Draw(layer)
-        drawing.rounded_rectangle((0, 0, width - 1, height - 1), radius=height // 2,
-                                  fill=(4, 40, 37, 242), outline='#ffffff', width=2 * SS)
-        drawing.text((width / 2, height / 2), text, font=label_font, fill='white', anchor='mm')
+        layer = _rotated_text(skill.upper(), label_font, '#ffffff', stroke='#03211f', stroke_width=3 * SS)
         dx, dy = -math.sin(angle), math.cos(angle)
         if dx < 0:
             dx, dy = -dx, -dy
         phi = math.degrees(math.atan2(-dy, dx))
         layer = layer.rotate(phi, resample=Image.BICUBIC, expand=True)
-        radius = outer - step * 0.55
+        radius = outer + 62 * SS
         img.alpha_composite(layer, (int(c + radius * math.cos(angle) - layer.width / 2),
                                     int(c + radius * math.sin(angle) - layer.height / 2)))
     if number is not None:
@@ -1285,7 +1291,7 @@ def wheel_choice(click, size=880):
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
         return None
     radius = math.hypot(x, y)
-    outer, inner = 404.0, 110.0
+    outer, inner = WHEEL_OUTER, WHEEL_INNER
     if radius > outer or radius < inner:
         return None
     band = int((outer - radius) / ((outer - inner) / 5))
@@ -1403,7 +1409,16 @@ def table_html(headers, rows, extra=''):
 def theme_css():
     return """<style>
     .stApp {background:#12897e;color:#eafffb;}
-    [data-testid="stMainBlockContainer"],.block-container {padding:.6rem .9rem 1.4rem!important;max-width:1560px;}
+    [data-testid="stMainBlockContainer"],.block-container {padding:6.9rem .9rem 1.6rem!important;max-width:1560px;}
+    .stApp [data-testid="stHeader"] {background:transparent!important;pointer-events:none!important;}
+    .stApp [data-testid="stHeader"] > div {pointer-events:none!important;}
+    .stApp [data-testid="stToolbar"],.stApp [data-testid="stToolbar"] * {pointer-events:auto!important;}
+    .stApp [data-testid="stDecoration"] {display:none!important;}
+    .stApp [data-testid="stTabs"] [role="tab"] p,.stApp [data-testid="stTabs"] [role="tab"] div,
+    .stApp [data-testid="stTabs"] [role="tab"] span {color:#cdeee8!important;}
+    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] p,
+    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] div,
+    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] span {color:#ffffff!important;font-weight:700!important;}
     [data-testid="stSidebar"],[data-testid="stSidebarContent"] {background:#0a4f48;}
     [data-testid="stSidebar"] * {color:#e6fffb;}
     [data-testid="stSidebar"] label,[data-testid="stSidebar"] label p,
@@ -2076,35 +2091,90 @@ def main():
             st.info('Crea una partita e registra le prime azioni: qui compaiono le statistiche.')
             return
         all_ids = [x['id'] for x in sorted_matches]
-        head = st.columns([1.35, 2.3, 1.15, 1.2])
-        mode = head[0].selectbox('Ambito', ['Tutte le partite', 'Più partite', 'Una partita'],
-                                 key='stats_mode', label_visibility='collapsed')
-        if mode == 'Una partita':
-            mid = head[1].selectbox('Partita', all_ids, format_func=lambda x: label_match(matches[x]),
-                                    key='stats_match_one', label_visibility='collapsed')
-            chosen = [mid]
-        elif mode == 'Più partite':
-            chosen = head[1].multiselect('Partite', all_ids, default=all_ids,
-                                         format_func=lambda x: label_match(matches[x]),
-                                         key='stats_match_many', label_visibility='collapsed')
-        else:
+        if 'stats_pick' not in st.session_state:
+            st.session_state['stats_pick'] = 'TUTTE'
+        pick = st.session_state['stats_pick']
+        stale = False
+        if isinstance(pick, str) and pick != 'TUTTE':
+            stale = pick not in all_ids
+        elif isinstance(pick, tuple):
+            stale = not set(pick).intersection(all_ids)
+        if stale:
+            pick = st.session_state['stats_pick'] = 'TUTTE'
+
+        st.markdown('<div class="vpanel-title" style="margin:6px 0 6px">Scegli le partite da analizzare</div>',
+                    unsafe_allow_html=True)
+        quick_ids = all_ids[:8]
+        quick = st.columns([1.05] + [1.45] * len(quick_ids))
+        if quick[0].button('Tutte le partite', key='pick_all', use_container_width=True,
+                           type='primary' if pick == 'TUTTE' else 'secondary'):
+            st.session_state['stats_pick'] = 'TUTTE'
+            st.rerun()
+        for column, mid in zip(quick[1:], quick_ids):
+            match = matches[mid]
+            label = date.fromisoformat(match['date']).strftime('%d/%m') + ' · ' + match['opponent'][:12]
+            if column.button(label, key='pick_' + mid, use_container_width=True,
+                             type='primary' if pick == mid else 'secondary',
+                             help=label_match(match)):
+                st.session_state['stats_pick'] = mid
+                st.rerun()
+        if len(all_ids) > len(quick_ids):
+            st.caption('Altre partite disponibili nella sezione “Più partite insieme”.')
+
+        with st.expander('Più partite insieme e filtro set', expanded=False):
+            if pick == 'TUTTE':
+                default_many = list(all_ids)
+            elif isinstance(pick, tuple):
+                default_many = [mid for mid in all_ids if mid in pick]
+            else:
+                default_many = [pick]
+            signature = str(abs(hash(tuple(default_many))) % 99991)
+            many = st.multiselect('Partite da analizzare', all_ids, default=default_many,
+                                  format_func=lambda x: label_match(matches[x]),
+                                  key='stats_multi_' + signature)
+            set_choice = st.selectbox('Set', ['Tutti'] + [1, 2, 3, 4, 5],
+                                      format_func=lambda x: 'Tutti i set' if x == 'Tutti' else 'Set ' + str(x),
+                                      key='stats_set_' + signature)
+            if len(many) > 1:
+                st.session_state['stats_pick'] = tuple(many)
+            elif len(many) == 1:
+                st.session_state['stats_pick'] = many[0]
+            else:
+                st.session_state['stats_pick'] = 'TUTTE'
+
+        pick = st.session_state['stats_pick']
+        if pick == 'TUTTE':
             chosen = list(all_ids)
-            head[1].markdown(f'<div class="hint">Analisi su tutte le {len(all_ids)} partite inserite</div>',
-                             unsafe_allow_html=True)
-        set_choice = head[2].selectbox('Set', ['Tutti'] + [1, 2, 3, 4, 5],
-                                       format_func=lambda x: 'Tutti i set' if x == 'Tutti' else 'Set ' + str(x),
-                                       key='stats_set_scope', label_visibility='collapsed')
+        elif isinstance(pick, tuple):
+            chosen = [mid for mid in all_ids if mid in pick]
+        else:
+            chosen = [pick]
         actions = [a for a in data['actions'] if a['match_id'] in set(chosen) and
                    (set_choice == 'Tutti' or a['set'] == set_choice)]
-        head[3].markdown(f'<div class="hint" style="text-align:center">{len(actions)} azioni<br>'
-                         f'{len(chosen)} partite</div>', unsafe_allow_html=True)
-        if not chosen:
-            st.info('Scegli almeno una partita nell’elenco qui sopra.')
-            return
+        st.caption(f'Stai analizzando {len(chosen)} partite · {len(actions)} azioni')
         if len(chosen) == 1:
             st.markdown(match_card(matches[chosen[0]], data['actions']), unsafe_allow_html=True)
         else:
             st.markdown(groups_card(chosen, actions), unsafe_allow_html=True)
+        with st.expander(f'Elenco di tutte le partite inserite ({len(all_ids)})', expanded=False):
+            rows = []
+            for index, mid in enumerate(all_ids, 1):
+                match = matches[mid]
+                own = [a for a in data['actions'] if a['match_id'] == mid]
+                played = [x for x in match['sets'] if x['played']]
+                rows.append([str(index), date.fromisoformat(match['date']).strftime('%d/%m/%Y'),
+                             _esc(match['opponent']), _esc(match.get('competition') or '—'),
+                             match_result(match),
+                             ' · '.join(f'{x["us"]}-{x["them"]}' for x in played) or '—',
+                             len(own),
+                             show_pct(efficiency_index(own)) if own else '<span class="na">—</span>',
+                             (f'{rating_index(own):.0f}' if own else '<span class="na">—</span>'),
+                             'sì' if mid in chosen else 'no'])
+            st.markdown(table_html(['#', 'Data', 'Avversaria', 'Competizione', 'Risultato', 'Set',
+                                    'Azioni', 'Eff', 'Val', 'Nell’analisi'], rows),
+                        unsafe_allow_html=True)
+            st.caption('Qui compaiono tutte le partite salvate. Usa i pulsanti in alto per scegliere '
+                       'quale partita analizzare.')
 
         st.markdown('<div style="height:6px"></div>', unsafe_allow_html=True)
         tabs = st.tabs(['Valutazioni giocatrici', 'Efficienza attacco', 'Fondamentali', 'Tabelle complete'])
@@ -2280,6 +2350,22 @@ def main():
         page = st.radio('Sezioni', ['Rilevazione', 'Statistiche', 'Rosa', 'Partite',
                                     'Assistente statistiche', 'Backup e impostazioni'],
                         label_visibility='collapsed')
+        if page == 'Statistiche' and matches:
+            st.markdown('<div class="vpanel-title" style="margin-top:14px">Partita da analizzare</div>',
+                        unsafe_allow_html=True)
+            sb_ids = [x['id'] for x in sorted_matches]
+            current = st.session_state.get('stats_pick', 'TUTTE')
+            if isinstance(current, tuple):
+                current = 'TUTTE'
+            if current != 'TUTTE' and current not in sb_ids:
+                current = 'TUTTE'
+            options = ['TUTTE'] + sb_ids
+            sel = st.selectbox('Partita da analizzare', options, index=options.index(current),
+                               format_func=lambda x: 'Tutte le partite' if x == 'TUTTE' else label_match(matches[x]),
+                               key='sb_pick_' + str(current), label_visibility='collapsed')
+            if sel != current:
+                st.session_state['stats_pick'] = sel
+                st.rerun()
         st.toggle('Dettagli azione (traiettoria, pallino, rete)', value=False, key='capture_details',
                   help='Attivo: dopo il click sulla griglia si può segnare traiettoria, pallino o punto sulla rete.')
         st.caption('Dati salvati in locale, nessuna chiave API richiesta.')
