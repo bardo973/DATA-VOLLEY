@@ -1241,43 +1241,50 @@ def _rotated_text(text, font, fill, stroke=None, stroke_width=0):
 
 
 def wheel_image(number=None, surname=''):
+    key = ('wheel', number, surname)
+    return _memo(key, lambda: _wheel_image(number, surname))
+
+
+def _wheel_image(number=None, surname=''):
     """Griglia radiale: settore = fondamentale, anello = voto."""
     from PIL import Image, ImageDraw, ImageFont
-    SS, S = 2, 880
+    SS, S, BASE = 2, 660, 880
+    k = S / BASE
+    px = lambda v: int(round(v * k * SS))
     img = Image.new('RGBA', (S * SS, S * SS), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     c = S / 2 * SS
-    outer, inner = WHEEL_OUTER * SS, WHEEL_INNER * SS
+    outer, inner = WHEEL_OUTER * k * SS, WHEEL_INNER * k * SS
     step = (outer - inner) / 5
     for i, vote in enumerate(VOTES):
         radius = outer - step * i
         draw.pieslice((c - radius, c - radius, c + radius, c + radius), 0, 360, fill=VOTE_BG[vote])
     draw.ellipse((c - inner, c - inner, c + inner, c + inner), fill='#0c4a44')
     sectors = len(WHEEL_SKILLS)
-    for k in range(sectors):
-        angle = math.radians(-90 + WHEEL_SECTOR * k)
+    for kk in range(sectors):
+        angle = math.radians(-90 + WHEEL_SECTOR * kk)
         draw.line([(c + inner * math.cos(angle), c + inner * math.sin(angle)),
                    (c + outer * math.cos(angle), c + outer * math.sin(angle))],
-                  fill='#0a3a35', width=4 * SS)
+                  fill='#0a3a35', width=max(2, px(4)))
     for i in range(6):
         radius = outer - step * i
-        draw.ellipse((c - radius, c - radius, c + radius, c + radius), outline='#0a3a35', width=3 * SS)
-    label_font = _font(27 * SS)
-    for k, skill in enumerate(WHEEL_SKILLS):
-        angle = math.radians(-90 + WHEEL_SECTOR * k + WHEEL_SECTOR / 2)
-        layer = _rotated_text(skill.upper(), label_font, '#ffffff', stroke='#03211f', stroke_width=3 * SS)
+        draw.ellipse((c - radius, c - radius, c + radius, c + radius), outline='#0a3a35', width=max(2, px(3)))
+    label_font = _font(px(27))
+    for kk, skill in enumerate(WHEEL_SKILLS):
+        angle = math.radians(-90 + WHEEL_SECTOR * kk + WHEEL_SECTOR / 2)
+        layer = _rotated_text(skill.upper(), label_font, '#ffffff', stroke='#03211f', stroke_width=max(2, px(3)))
         dx, dy = -math.sin(angle), math.cos(angle)
         if dx < 0:
             dx, dy = -dx, -dy
         phi = math.degrees(math.atan2(-dy, dx))
         layer = layer.rotate(phi, resample=Image.BICUBIC, expand=True)
-        radius = outer + 62 * SS
+        radius = outer + px(62)
         img.alpha_composite(layer, (int(c + radius * math.cos(angle) - layer.width / 2),
                                     int(c + radius * math.sin(angle) - layer.height / 2)))
     if number is not None:
-        draw.text((c, c - 16 * SS), str(number), font=_font(66 * SS), fill='white', anchor='mm')
+        draw.text((c, c - px(16)), str(number), font=_font(px(66)), fill='white', anchor='mm')
     if surname:
-        draw.text((c, c + 46 * SS), str(surname).upper()[:11], font=_font(19 * SS), fill='#a9e7de', anchor='mm')
+        draw.text((c, c + px(46)), str(surname).upper()[:11], font=_font(px(19)), fill='#a9e7de', anchor='mm')
     return img.resize((S, S), Image.LANCZOS)
 
 
@@ -1328,7 +1335,29 @@ def vote_chips(actions, compact=False):
     return '<div class="vchips">' + ''.join(parts) + '</div>'
 
 
+_IMAGE_MEMO = {}
+
+
+def _memo(key, builder):
+    """Tiene in memoria le immagini gia' disegnate: nessun ridisegno a ogni rerun."""
+    try:
+        if key in _IMAGE_MEMO:
+            return _IMAGE_MEMO[key]
+        value = builder()
+        if len(_IMAGE_MEMO) > 96:
+            _IMAGE_MEMO.clear()
+        _IMAGE_MEMO[key] = value
+        return value
+    except TypeError:
+        return builder()
+
+
 def court_image(cells, width=300, net_label='RETE'):
+    key = ('court', width, net_label, tuple(sorted((str(k), tuple(map(str, v))) for k, v in cells.items())))
+    return _memo(key, lambda: _court_image(cells, width, net_label))
+
+
+def _court_image(cells, width=300, net_label='RETE'):
     """Campo verticale con sei zone; cells = {zona: (testo, sottotesto, colore)}."""
     from PIL import Image, ImageDraw
     SS = 2
@@ -1360,6 +1389,11 @@ def court_image(cells, width=300, net_label='RETE'):
 
 
 def zone_map_image(rows, label='azioni'):
+    key = ('zone', label, tuple(sorted((str(k), tuple(v)) for k, v in rows.items())))
+    return _memo(key, lambda: _zone_map_image(rows, label))
+
+
+def _zone_map_image(rows, label='azioni'):
     """Mappa di calore per zona: rows = {zona: (conteggio, efficienza)}."""
     from PIL import Image, ImageDraw
     SS = 2
@@ -1560,11 +1594,13 @@ def main():
     st.set_page_config(page_title='Volley Statistiche', page_icon='🏐', layout='wide')
     st.markdown(theme_css(), unsafe_allow_html=True)
 
-    try:
-        data = load_data()
-    except Exception:
-        st.error('Non riesco a leggere il file dati. Per sicurezza non lo sovrascrivo. Controlla il file oppure recupera una copia di backup prima di riavviare.')
-        st.stop()
+    if 'data' not in st.session_state:
+        try:
+            st.session_state['data'] = load_data()
+        except Exception:
+            st.error('Non riesco a leggere il file dati. Per sicurezza non lo sovrascrivo. Controlla il file oppure recupera una copia di backup prima di riavviare.')
+            st.stop()
+    data = st.session_state['data']
 
     def commit(message='', point_popup=None):
         try:
@@ -1591,14 +1627,17 @@ def main():
     background_transparency = settings.get('background_transparency', 15)
     panel_opacity = max(65, settings.get('panel_opacity', 80))
     if background:
-        raw = base64.b64decode(background)
-        static_dir = APP_DIR / 'static'
-        static_dir.mkdir(exist_ok=True)
-        background_file = static_dir / 'background.jpg'
-        if not background_file.exists() or hashlib.sha256(background_file.read_bytes()).digest() != hashlib.sha256(raw).digest():
-            background_file.write_bytes(raw)
+        if st.session_state.get('bg_len') != len(background):
+            raw = base64.b64decode(background)
+            static_dir = APP_DIR / 'static'
+            static_dir.mkdir(exist_ok=True)
+            background_file = static_dir / 'background.jpg'
+            if not background_file.exists() or hashlib.sha256(background_file.read_bytes()).digest() != hashlib.sha256(raw).digest():
+                background_file.write_bytes(raw)
+            st.session_state['bg_len'] = len(background)
+            st.session_state['bg_digest'] = hashlib.sha256(raw).hexdigest()[:12]
         if st.get_option('server.enableStaticServing'):
-            digest = hashlib.sha256(raw).hexdigest()[:12]
+            digest = st.session_state.get('bg_digest') or ''
             alpha = background_transparency / 100
             st.markdown('<style>.stApp{background:linear-gradient(rgba(18,137,126,' + str(alpha) +
                         '),rgba(18,137,126,' + str(alpha) + ')),url("app/static/background.jpg?v=' + digest +
@@ -1732,7 +1771,7 @@ def main():
                 st.image(wheel_image(p['number'], surname), width=420)
                 st.warning('Per usare la griglia serve il componente di click sulle immagini: aggiorna le dipendenze con requirements.txt.')
             else:
-                click = streamlit_image_coordinates(wheel_image(p['number'], surname), width=440,
+                click = streamlit_image_coordinates(wheel_image(p['number'], surname), width=390,
                                                     key='wheel_' + pid + '_' + str(set_no), cursor='pointer')
                 if click:
                     event = click.get('unix_time', str(click))
@@ -1863,7 +1902,6 @@ def main():
                         prefix = 'benchlib_' if p['role'] == 'Libero' else 'bench_'
                         if st.button(str(p['number']), key=prefix + p['id'], help=label_player(p)):
                             st.session_state['bench_player'] = p['id']
-                            st.rerun()
                         st.markdown('<div style="height:4px"></div>', unsafe_allow_html=True)
             else:
                 st.caption('Nessuna giocatrice fuori dal campo.')
@@ -1889,7 +1927,6 @@ def main():
                                              key=prefix + mid + '_' + str(set_no) + '_' + zone,
                                              help=label_player(players[pid])):
                                     st.session_state['wheel_player'] = pid
-                                    st.rerun()
                                 st.markdown(f'<div class="court-name">{_esc(players[pid]["name"].split()[-1])}'
                                             f'<span>zona {zone}</span></div>', unsafe_allow_html=True)
                             else:
