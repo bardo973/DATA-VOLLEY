@@ -1122,16 +1122,19 @@ VOTES = ['++', '+', '/', '-', '--']
 VOTE_BG = {'++': '#d92b1f', '+': '#e2621b', '/': '#eda32a', '-': '#f2cf63', '--': '#fbefc4'}
 VOTE_TEXT = {'++': 'perfetto', '+': 'positivo', '/': 'impreciso', '-': 'negativo', '--': 'errore'}
 VOTE_SCORE = {'++': 1.0, '+': 0.5, '/': 0.0, '-': -0.5, '--': -1.0}
-SKILL_ORDER = ['Battuta', 'Ricezione', 'Palleggio', 'Attacco', 'Muro', 'Difesa']
-SKILL_SHORT = {'Battuta': 'Bat', 'Ricezione': 'Ric', 'Palleggio': 'Pal', 'Attacco': 'Att',
-               'Muro': 'Mur', 'Difesa': 'Dif'}
+SKILL_ORDER = ['Battuta', 'Ricezione', 'Appoggio', 'Palleggio', 'Attacco', 'Muro', 'Difesa']
+SKILL_SHORT = {'Battuta': 'Bat', 'Ricezione': 'Ric', 'Appoggio': 'App', 'Palleggio': 'Pal',
+               'Attacco': 'Att', 'Muro': 'Mur', 'Difesa': 'Dif'}
 SKILL_METRIC = {'Battuta': 'Efficienza battuta %', 'Ricezione': 'Efficienza ricezione %',
-                'Palleggio': 'Palleggio perfetto %', 'Attacco': 'Efficienza attacco %',
-                'Muro': 'Efficienza muro %', 'Difesa': 'Difesa positiva %'}
-WHEEL_SKILLS = ['Battuta', 'Attacco', 'Muro', 'Difesa', 'Ricezione', 'Palleggio']
+                'Appoggio': 'Efficienza appoggio %', 'Palleggio': 'Palleggio perfetto %',
+                'Attacco': 'Efficienza attacco %', 'Muro': 'Efficienza muro %',
+                'Difesa': 'Difesa positiva %'}
+WHEEL_SKILLS = ['Battuta', 'Attacco', 'Muro', 'Difesa', 'Appoggio', 'Ricezione', 'Palleggio']
+WHEEL_SECTOR = 360.0 / len(WHEEL_SKILLS)
 SKILL_VOTE_OUTCOME = {
     'Battuta': {'++': 'Ace', '+': 'In gioco', '/': 'Imprecisa (/)', '-': 'Negativa (-)', '--': 'Errore'},
     'Ricezione': {'++': 'Perfetta (3)', '+': 'Positiva (2)', '/': 'Imprecisa (/)', '-': 'Negativa (1)', '--': 'Errore (0)'},
+    'Appoggio': {'++': 'Perfetta (3)', '+': 'Positiva (2)', '/': 'Imprecisa (/)', '-': 'Negativa (1)', '--': 'Errore (0)'},
     'Palleggio': {'++': 'Perfetta (3)', '+': 'Positiva (2)', '/': 'Imprecisa (1)', '-': 'Negativa (1)', '--': 'Errore (0)'},
     'Attacco': {'++': 'Punto', '+': 'In gioco', '/': 'Murato', '-': 'Negativa (-)', '--': 'Errore'},
     'Muro': {'++': 'Punto', '+': 'Tocco utile', '/': 'Imprecisa (/)', '-': 'Negativa (-)', '--': 'Errore'},
@@ -1234,29 +1237,35 @@ def wheel_image(number=None, surname=''):
         radius = outer - step * i
         draw.pieslice((c - radius, c - radius, c + radius, c + radius), 0, 360, fill=VOTE_BG[vote])
     draw.ellipse((c - inner, c - inner, c + inner, c + inner), fill='#0c4a44')
-    for k in range(6):
-        angle = math.radians(-90 + 60 * k)
+    sectors = len(WHEEL_SKILLS)
+    for k in range(sectors):
+        angle = math.radians(-90 + WHEEL_SECTOR * k)
         draw.line([(c + inner * math.cos(angle), c + inner * math.sin(angle)),
                    (c + outer * math.cos(angle), c + outer * math.sin(angle))],
                   fill='#0a3a35', width=4 * SS)
     for i in range(6):
         radius = outer - step * i
         draw.ellipse((c - radius, c - radius, c + radius, c + radius), outline='#0a3a35', width=3 * SS)
-    font = _font(28 * SS)
+    label_font = _font(25 * SS)
+    probe = ImageDraw.Draw(Image.new('RGBA', (8, 8)))
     for k, skill in enumerate(WHEEL_SKILLS):
-        angle = math.radians(-90 + 60 * k + 30)
-        layer = _rotated_text(skill.upper(), font, 'white')
-        plate = Image.new('RGBA', layer.size, (0, 0, 0, 0))
-        ImageDraw.Draw(plate).rounded_rectangle((0, 0, layer.width - 1, layer.height - 1),
-                                                radius=12 * SS, fill=(7, 52, 47, 210))
-        plate.alpha_composite(layer)
-        layer = plate
+        angle = math.radians(-90 + WHEEL_SECTOR * k + WHEEL_SECTOR / 2)
+        text = skill.upper()
+        box = probe.textbbox((0, 0), text, font=label_font)
+        tw, th = box[2] - box[0], box[3] - box[1]
+        width = int(tw + 34 * SS)
+        height = int(th + 20 * SS)
+        layer = Image.new('RGBA', (width, height), (0, 0, 0, 0))
+        drawing = ImageDraw.Draw(layer)
+        drawing.rounded_rectangle((0, 0, width - 1, height - 1), radius=height // 2,
+                                  fill=(4, 40, 37, 242), outline='#ffffff', width=2 * SS)
+        drawing.text((width / 2, height / 2), text, font=label_font, fill='white', anchor='mm')
         dx, dy = -math.sin(angle), math.cos(angle)
         if dx < 0:
             dx, dy = -dx, -dy
         phi = math.degrees(math.atan2(-dy, dx))
         layer = layer.rotate(phi, resample=Image.BICUBIC, expand=True)
-        radius = outer - step * 0.5
+        radius = outer - step * 0.55
         img.alpha_composite(layer, (int(c + radius * math.cos(angle) - layer.width / 2),
                                     int(c + radius * math.sin(angle) - layer.height / 2)))
     if number is not None:
@@ -1282,7 +1291,7 @@ def wheel_choice(click, size=880):
     band = int((outer - radius) / ((outer - inner) / 5))
     band = max(0, min(4, band))
     angle = (math.degrees(math.atan2(y, x)) + 90) % 360
-    sector = int(angle // 60) % 6
+    sector = int(angle // WHEEL_SECTOR) % len(WHEEL_SKILLS)
     return WHEEL_SKILLS[sector], VOTES[band]
 
 
@@ -1426,12 +1435,21 @@ def theme_css():
     .stApp [data-testid="stExpander"] summary p {color:#eafffb!important;}
     .stApp [data-testid="stAlert"] {background:#0d5b52;color:#eafffb;border-radius:10px;}
     .stApp [data-testid="stAlert"] p {color:#eafffb!important;}
-    .stApp [data-testid="stTabs"] {margin-top:4px;}
-    .stApp [data-testid="stTabs"] [data-baseweb="tab-list"] {gap:6px;}
+    .stApp [data-testid="stTabs"] {margin-top:12px;}
+    .stApp [data-testid="stTabs"] [data-baseweb="tab-list"] {gap:6px;padding-top:8px;padding-bottom:2px;}
     .stApp [data-testid="stTabs"] button {background:transparent;border:none;color:#bfeee6;padding:.35rem .3rem .6rem;font-size:.85rem;}
     .stApp [data-testid="stTabs"] button[aria-selected="true"] {color:#ffffff!important;border-bottom:3px solid #eda32a;border-radius:0;}
-    .stApp [data-testid="stTabs"] button p,.stApp [data-testid="stTabs"] button div {color:#cdeee8!important;}
-    .stApp [data-testid="stTabs"] button[aria-selected="true"] p {color:#ffffff!important;font-weight:700!important;}
+    .stApp [data-testid="stTabs"] button p,.stApp [data-testid="stTabs"] button div,
+    .stApp [data-testid="stTabs"] button span {color:#cdeee8!important;}
+    .stApp [data-testid="stTabs"] button[aria-selected="true"] p,
+    .stApp [data-testid="stTabs"] button[aria-selected="true"] span,
+    .stApp [data-testid="stTabs"] button[aria-selected="true"] div {color:#ffffff!important;font-weight:700!important;}
+    .stApp [data-testid="stTabs"] [role="tab"] p,.stApp [data-testid="stTabs"] [role="tab"] div,
+    .stApp [data-testid="stTabs"] [role="tab"] span {color:#cdeee8!important;}
+    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] p,
+    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] div,
+    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] span {color:#ffffff!important;font-weight:700!important;}
+    .stApp [data-testid="stTabs"] [class*="SelectionIndicator"] {background:#eda32a!important;}
     .stApp [data-testid="stTabs"] button:hover p {color:#ffffff!important;}
 
     /* ---------- intestazione punteggio ---------- */
@@ -1713,7 +1731,8 @@ def main():
                 f'{"color:#3a1a06" if v in ("-", "--") else "color:#fff"}">{v}</span>'
                 for v in VOTES) + '<span>anello esterno = ++ perfetto · centro = -- errore</span></div>',
                 unsafe_allow_html=True)
-            st.caption('Un click sul settore registra subito il fondamentale con quel voto.')
+            st.caption('Settori in senso orario dall’alto: ' + ' · '.join(WHEEL_SKILLS) +
+                       '. Un click sul settore registra subito il fondamentale con quel voto.')
             if st.button('Annulla', use_container_width=True, key='wheel_cancel'):
                 st.session_state.pop('wheel_player', None)
                 st.rerun()
