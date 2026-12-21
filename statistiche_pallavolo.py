@@ -1429,7 +1429,10 @@ def theme_css():
     .stApp [data-testid="stTabs"] {margin-top:4px;}
     .stApp [data-testid="stTabs"] [data-baseweb="tab-list"] {gap:6px;}
     .stApp [data-testid="stTabs"] button {background:transparent;border:none;color:#bfeee6;padding:.35rem .3rem .6rem;font-size:.85rem;}
-    .stApp [data-testid="stTabs"] button[aria-selected="true"] {color:#ffffff;border-bottom:3px solid #eda32a;border-radius:0;}
+    .stApp [data-testid="stTabs"] button[aria-selected="true"] {color:#ffffff!important;border-bottom:3px solid #eda32a;border-radius:0;}
+    .stApp [data-testid="stTabs"] button p,.stApp [data-testid="stTabs"] button div {color:#cdeee8!important;}
+    .stApp [data-testid="stTabs"] button[aria-selected="true"] p {color:#ffffff!important;font-weight:700!important;}
+    .stApp [data-testid="stTabs"] button:hover p {color:#ffffff!important;}
 
     /* ---------- intestazione punteggio ---------- */
     .scorebar {display:flex;align-items:center;justify-content:space-between;gap:10px;background:#0b5750;
@@ -2017,29 +2020,79 @@ def main():
             bench_dialog(st.session_state['bench_player'])
 
     # ------------------------------------------------------------ statistiche
+    def groups_card(chosen, actions):
+        '''Riepilogo di più partite: una riga per ogni partita inserita, anche senza azioni.'''
+        rows = []
+        for index, mid in enumerate(chosen, 1):
+            match = matches[mid]
+            own = [a for a in actions if a['match_id'] == mid]
+            own_all = [a for a in data['actions'] if a['match_id'] == mid]
+            played = [s for s in match['sets'] if s['played']]
+            sets_txt = ' · '.join(f'{s["us"]}-{s["them"]}' for s in played) or '—'
+            rows.append([f'<b>{_esc(match["opponent"])}</b>',
+                         date.fromisoformat(match['date']).strftime('%d/%m/%y'),
+                         _esc(match.get('competition') or '—'),
+                         match_result(match), sets_txt,
+                         len(own_all), len(own),
+                         show_pct(efficiency_index(own)) if own else '<span class="na">—</span>',
+                         (f'{rating_index(own):.0f}' if own else '<span class="na">—</span>')])
+        total = statistics(actions)
+        body = ''.join(('<tr class="odd">' if i % 2 else '<tr>') + ''.join(f'<td>{c}</td>' for c in row) + '</tr>'
+                       for i, row in enumerate(rows))
+        return f'''<div class="vpanel" style="margin-bottom:8px">
+            <div style="display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;align-items:center">
+                <div style="font-size:1.1rem;font-weight:800">{_esc(data['team'])}
+                    <span style="color:#8fd8ce">·</span> {len(chosen)} partite</div>
+                <div style="font-size:.8rem;color:#bfeee6">{len(actions)} azioni nell’ambito scelto
+                    · punti {total['Punti rilevati']} · errori {total['Errori / attacchi murati']}
+                    · efficienza {show_pct(efficiency_index(actions))} · valutazione {rating_index(actions):.0f}</div>
+            </div>
+            <table class="vtable" style="margin-top:8px"><thead><tr><th>Avversaria</th><th>Data</th><th>Competizione</th>
+            <th>Risultato</th><th>Set</th><th>Azioni</th><th>Nell’ambito</th><th>Eff</th><th>Val</th></tr></thead>
+            <tbody>{body}</tbody></table>
+        </div>'''
+
     def stats_page():
         if not matches:
             st.info('Crea una partita e registra le prime azioni: qui compaiono le statistiche.')
             return
-        head = st.columns([2.6, 1.1, 2.0])
-        mid = head[0].selectbox('Partita', [m['id'] for m in sorted_matches],
-                                format_func=lambda x: label_match(matches[x]), key='stats_match',
-                                label_visibility='collapsed')
-        m = matches[mid]
-        set_choice = head[1].selectbox('Set', ['Tutti'] + [1, 2, 3, 4, 5],
+        all_ids = [x['id'] for x in sorted_matches]
+        head = st.columns([1.35, 2.3, 1.15, 1.2])
+        mode = head[0].selectbox('Ambito', ['Tutte le partite', 'Più partite', 'Una partita'],
+                                 key='stats_mode', label_visibility='collapsed')
+        if mode == 'Una partita':
+            mid = head[1].selectbox('Partita', all_ids, format_func=lambda x: label_match(matches[x]),
+                                    key='stats_match_one', label_visibility='collapsed')
+            chosen = [mid]
+        elif mode == 'Più partite':
+            chosen = head[1].multiselect('Partite', all_ids, default=all_ids,
+                                         format_func=lambda x: label_match(matches[x]),
+                                         key='stats_match_many', label_visibility='collapsed')
+        else:
+            chosen = list(all_ids)
+            head[1].markdown(f'<div class="hint">Analisi su tutte le {len(all_ids)} partite inserite</div>',
+                             unsafe_allow_html=True)
+        set_choice = head[2].selectbox('Set', ['Tutti'] + [1, 2, 3, 4, 5],
                                        format_func=lambda x: 'Tutti i set' if x == 'Tutti' else 'Set ' + str(x),
-                                       key='stats_set_' + mid, label_visibility='collapsed')
-        actions = [a for a in data['actions'] if a['match_id'] == mid and
+                                       key='stats_set_scope', label_visibility='collapsed')
+        actions = [a for a in data['actions'] if a['match_id'] in set(chosen) and
                    (set_choice == 'Tutti' or a['set'] == set_choice)]
-        head[2].markdown(f'<div class="hint" style="text-align:center">{len(actions)} azioni nei filtri</div>',
-                         unsafe_allow_html=True)
-        st.markdown(match_card(m, data['actions']), unsafe_allow_html=True)
+        head[3].markdown(f'<div class="hint" style="text-align:center">{len(actions)} azioni<br>'
+                         f'{len(chosen)} partite</div>', unsafe_allow_html=True)
+        if not chosen:
+            st.info('Scegli almeno una partita nell’elenco qui sopra.')
+            return
+        if len(chosen) == 1:
+            st.markdown(match_card(matches[chosen[0]], data['actions']), unsafe_allow_html=True)
+        else:
+            st.markdown(groups_card(chosen, actions), unsafe_allow_html=True)
 
         st.markdown('<div style="height:6px"></div>', unsafe_allow_html=True)
         tabs = st.tabs(['Valutazioni giocatrici', 'Efficienza attacco', 'Fondamentali', 'Tabelle complete'])
 
         with tabs[0]:
-            lineup = {pid for court in m.get('courts', {}).values() for pid in court.values() if pid}
+            lineup = {pid for mmid in chosen for court in matches[mmid].get('courts', {}).values()
+                      for pid in court.values() if pid}
             rows = []
             totals = []
             for p in sorted(data['players'], key=lambda x: x['number']):
@@ -2193,7 +2246,12 @@ def main():
                 st.caption('Valutazioni del fondamentale scelto. Il filtro “Tipo” restringe a un esito, “Voto” a un livello della griglia.')
 
         with tabs[3]:
-            legacy_analysis(data, players, matches, sorted_matches)
+            scoped_matches = {mmid: matches[mmid] for mmid in chosen}
+            scoped_data = dict(data)
+            scoped_data['actions'] = actions
+            scoped_data['matches'] = [x for x in data['matches'] if x['id'] in scoped_matches]
+            legacy_analysis(scoped_data, players, scoped_matches,
+                            [x for x in sorted_matches if x['id'] in scoped_matches])
 
     # ------------------------------------------------------------ avvio
     with st.sidebar:
