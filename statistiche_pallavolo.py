@@ -423,13 +423,8 @@ def attack_start_from_setting(actions, match_id, set_no, attack_zone=None):
             'setting_id': recent['id']}
 
 
-ATTACK_COLORS = {'#': '#1676df', '+': '#ffffff', '-': '#79dbff', '/': '#ffba47', '=': '#d82525'}
-ATTACK_LEGEND = 'Blu #: punto · Bianco +: in gioco · Azzurro -: negativa · Giallo /: murato · Rosso =: errore'
-
-
 def attack_color(outcome):
-    # Il colore segue il simbolo dell’esito: anche gli esiti vecchi restano leggibili.
-    return ATTACK_COLORS.get(outcome_symbol(outcome), '#ffffff')
+    return '#1676df' if outcome=='Punto' else ('#ffffff' if outcome in ('In gioco','Negativa (-)') else '#d82525')
 
 
 def attack_image(path=None, outcome=None, actions=None):
@@ -574,287 +569,6 @@ def validate_data(data):
         if not isinstance(a.get('created'), str):
             raise ValueError('Data di registrazione mancante.')
     return data
-
-
-def _unit_point(value):
-    if not isinstance(value, dict):
-        return None
-    try:
-        x, y = float(value['x']), float(value['y'])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if 0 <= x <= 1 and 0 <= y <= 1:
-        return {'x': x, 'y': y}
-    return None
-
-
-def _outcome_word(value):
-    return str(value).split('(')[0].strip().lower()
-
-
-def import_backup(payload):
-    """Legge anche i backup creati da versioni precedenti dell’app.
-
-    Ripara i campi che la validazione attuale rifiuterebbe (esiti con
-    etichette vecchie, traiettorie incomplete, formazioni parziali,
-    immagini di sfondo non più leggibili) e restituisce i dati ripuliti
-    insieme all’elenco delle correzioni applicate.
-    """
-    if not isinstance(payload, dict) or payload.get('version') != 1:
-        raise ValueError('il file non è un backup di Volley Statistiche.')
-    data_copy = copy.deepcopy(payload)
-    fixes = []
-
-    def fix(message):
-        if message not in fixes:
-            fixes.append(message)
-
-    if not isinstance(data_copy.get('team'), str) or not data_copy['team'].strip():
-        data_copy['team'] = 'La mia squadra'
-        fix('nome squadra mancante riportato al valore predefinito')
-    else:
-        data_copy['team'] = data_copy['team'].strip()
-    for key in ('players', 'matches', 'actions'):
-        if not isinstance(data_copy.get(key), list):
-            data_copy[key] = []
-            fix('la sezione ' + key + ' mancava ed è stata aggiunta vuota')
-
-    for key in ('players', 'matches', 'actions'):
-        seen = set()
-        kept = []
-        for item in data_copy[key]:
-            if not isinstance(item, dict):
-                fix('una voce non leggibile è stata scartata')
-                continue
-            ident = item.get('id')
-            if not isinstance(ident, str) or not ident.strip() or ident in seen:
-                ident = uid()
-                item['id'] = ident
-                fix('alcuni identificativi mancanti o duplicati sono stati rigenerati')
-            seen.add(ident)
-            kept.append(item)
-        data_copy[key] = kept
-
-    players = []
-    for p in data_copy['players']:
-        name = p.get('name')
-        if not isinstance(name, str) or not name.strip():
-            fix('una giocatrice senza nome è stata scartata')
-            continue
-        p['name'] = name.strip()
-        if p.get('role') not in ROLES:
-            p['role'] = 'Banda'
-            fix('un ruolo non riconosciuto è stato impostato su Banda')
-        try:
-            number = int(p.get('number'))
-        except (TypeError, ValueError):
-            number = 0
-        number = max(0, min(99, number))
-        if p.get('number') != number:
-            p['number'] = number
-            fix('alcuni numeri di maglia non validi sono stati corretti')
-        if type(p.get('active')) is not bool:
-            p['active'] = True if p.get('active') is None else bool(p.get('active'))
-            fix('lo stato delle giocatrici è stato riportato a attiva o archiviata')
-        players.append(p)
-    data_copy['players'] = players
-    player_ids = {p['id'] for p in players}
-    roles = {p['id']: p['role'] for p in players}
-
-    def score(value):
-        try:
-            return max(0, min(100, int(value)))
-        except (TypeError, ValueError):
-            return 0
-
-    matches = []
-    for m in data_copy['matches']:
-        if not isinstance(m.get('opponent'), str) or not m['opponent'].strip():
-            m['opponent'] = 'Avversaria'
-            fix('una partita senza avversaria è stata rinominata «Avversaria»')
-        else:
-            m['opponent'] = m['opponent'].strip()
-        try:
-            date.fromisoformat(str(m.get('date', ''))[:10])
-        except ValueError:
-            m['date'] = date.today().isoformat()
-            fix('una data non valida è stata sostituita con la data di oggi')
-        else:
-            m['date'] = str(m['date'])[:10]
-        for field in ('competition', 'notes'):
-            if not isinstance(m.get(field), str):
-                m[field] = ''
-        old_sets = m.get('sets')
-        good_sets = isinstance(old_sets, list) and len(old_sets) == 5 and all(isinstance(s, dict) for s in old_sets)
-        sets = []
-        for index in range(5):
-            s = old_sets[index] if isinstance(old_sets, list) and index < len(old_sets) and isinstance(old_sets[index], dict) else {}
-            sets.append({'us': score(s.get('us', 0)), 'them': score(s.get('them', 0)), 'played': bool(s.get('played', False))})
-        if not good_sets:
-            fix('i punteggi dei set sono stati completati a cinque set')
-        m['sets'] = sets
-        service = m.get('service')
-        if service is not None:
-            clean_service = {str(k): bool(v) for k, v in service.items() if str(k) in {'1', '2', '3', '4', '5'}} if isinstance(service, dict) else {}
-            if clean_service != service:
-                fix('lo stato del servizio è stato ripulito')
-            m['service'] = clean_service
-        clean_courts = {}
-        courts = m.get('courts')
-        if courts is not None:
-            if isinstance(courts, dict):
-                for set_key, court in courts.items():
-                    if str(set_key) not in {'1', '2', '3', '4', '5'} or not isinstance(court, dict):
-                        fix('una formazione non leggibile è stata rimossa')
-                        continue
-                    slots = {}
-                    used = set()
-                    for slot in (str(i) for i in range(1, 7)):
-                        pid = court.get(slot)
-                        if pid not in player_ids or pid in used:
-                            pid = None
-                        else:
-                            used.add(pid)
-                        slots[slot] = pid
-                    if slots != court:
-                        fix('alcune formazioni sono state ripulite da giocatrici mancanti o duplicate')
-                    clean_courts[str(set_key)] = slots
-            else:
-                fix('una formazione non leggibile è stata rimossa')
-            m['courts'] = clean_courts
-        links = m.get('libero_replacements')
-        if links is not None:
-            clean_links = {}
-            if isinstance(links, dict):
-                for set_key, pairs in links.items():
-                    if str(set_key) not in {'1', '2', '3', '4', '5'} or not isinstance(pairs, dict):
-                        continue
-                    court = clean_courts.get(str(set_key), {})
-                    kept_pairs = {}
-                    for lib, original in pairs.items():
-                        if (lib in player_ids and original in player_ids and roles.get(lib) == 'Libero'
-                                and roles.get(original) != 'Libero' and lib in court.values() and original not in court.values()):
-                            kept_pairs[lib] = original
-                    if kept_pairs or not pairs:
-                        clean_links[str(set_key)] = kept_pairs
-                    if kept_pairs != pairs:
-                        fix('alcuni collegamenti del libero non validi sono stati rimossi')
-            else:
-                fix('alcuni collegamenti del libero non validi sono stati rimossi')
-            m['libero_replacements'] = clean_links
-        matches.append(m)
-    data_copy['matches'] = matches
-    match_ids = {m['id'] for m in matches}
-    match_dates = {m['id']: m['date'] for m in matches}
-
-    actions = []
-    for a in data_copy['actions']:
-        skill = a.get('skill')
-        if skill not in OUTCOMES:
-            fix('alcune azioni con fondamentale sconosciuto sono state scartate')
-            continue
-        if a.get('match_id') not in match_ids:
-            fix('alcune azioni senza partita valida sono state scartate')
-            continue
-        if skill == 'Altro':
-            if a.get('player_id') is not None:
-                a['player_id'] = None
-                fix('alcune azioni di squadra avevano una giocatrice e sono state riportate al totale squadra')
-        elif a.get('player_id') not in player_ids:
-            fix('alcune azioni senza giocatrice valida sono state scartate')
-            continue
-        options = OUTCOMES[skill]
-        if a.get('outcome') not in options:
-            current = a.get('outcome')
-            candidates = [o for o in options if _outcome_word(o) == _outcome_word(current)]
-            if not candidates and outcome_symbol(current) != '=':
-                candidates = [o for o in options if outcome_symbol(o) == outcome_symbol(current)]
-            if not candidates:
-                fix('alcune azioni con esito non riconosciuto sono state scartate')
-                continue
-            a['outcome'] = candidates[0]
-            fix('alcuni esiti di versioni precedenti sono stati ricondotti all’esito equivalente più vicino')
-        try:
-            set_number = int(a.get('set'))
-        except (TypeError, ValueError):
-            set_number = 1
-        set_number = max(1, min(5, set_number))
-        if a.get('set') != set_number:
-            a['set'] = set_number
-            fix('alcuni set non validi sono stati corretti')
-        if not isinstance(a.get('created'), str):
-            a['created'] = match_dates[a['match_id']] + 'T00:00:00'
-            fix('ad alcune azioni è stata aggiunta la data della partita')
-        path = a.get('attack_path')
-        if path is not None:
-            start = _unit_point(path.get('start')) if isinstance(path, dict) else None
-            end = _unit_point(path.get('end')) if isinstance(path, dict) else None
-            if skill == 'Attacco' and start and end:
-                a['attack_path'] = {'start': start, 'end': end}
-            else:
-                a['attack_path'] = None
-                fix('alcune traiettorie d’attacco incomplete o non valide sono state rimosse')
-        if a.get('reception_point') is not None:
-            point = _unit_point(a.get('reception_point')) if skill == 'Ricezione' else None
-            if point is None:
-                fix('alcuni pallini di ricezione non validi sono stati rimossi')
-            a['reception_point'] = point
-        if a.get('set_point') is not None:
-            net = a.get('set_point')
-            clean_net = None
-            if skill == 'Palleggio' and isinstance(net, dict):
-                try:
-                    nx, ny = float(net['x']), float(net['y'])
-                    clean_net = {'x': min(max(nx, NET_BOUNDS[0]), NET_BOUNDS[2]),
-                                 'y': min(max(ny, NET_BOUNDS[1]), NET_BOUNDS[3])}
-                except (KeyError, TypeError, ValueError):
-                    clean_net = None
-            if clean_net != net:
-                fix('alcuni punti dell’alzata fuori dalla foto della rete sono stati riportati dentro i bordi o rimossi')
-            a['set_point'] = clean_net
-        if a.get('body_zone') is not None and a.get('body_zone') not in BODY_ZONES:
-            a['body_zone'] = None
-            fix('alcune zone del corpo non riconosciute sono state rimosse')
-        if a.get('body_point') is not None:
-            point = _unit_point(a.get('body_point'))
-            if point is None:
-                fix('alcuni punti sulla sagoma non validi sono stati rimossi')
-            a['body_point'] = point
-        actions.append(a)
-    data_copy['actions'] = actions
-
-    settings = data_copy.get('settings')
-    if not isinstance(settings, dict):
-        data_copy['settings'] = {}
-        settings = data_copy['settings']
-    for option in ('background_transparency', 'panel_opacity'):
-        if option in settings:
-            try:
-                value = max(0, min(100, int(settings[option])))
-            except (TypeError, ValueError):
-                settings.pop(option, None)
-            else:
-                if value != settings[option]:
-                    settings[option] = value
-                    fix('le percentuali di trasparenza sono state riportate tra 0 e 100')
-    image = settings.get('background')
-    if image is not None:
-        valid = isinstance(image, str) and len(image) <= 15000000
-        if valid and image:
-            try:
-                raw_image = base64.b64decode(image, validate=True)
-                from PIL import Image
-                with Image.open(io.BytesIO(raw_image)) as im:
-                    valid = im.format == 'JPEG' and im.width <= 2000 and im.height <= 2000
-                    im.verify()
-            except Exception:
-                valid = False
-        if not valid:
-            settings.pop('background', None)
-            fix('l’immagine di sfondo del backup non era leggibile ed è stata rimossa')
-
-    validate_data(data_copy)
-    return data_copy, fixes
 
 
 def load_data():
@@ -1374,7 +1088,7 @@ def live_detail_summary(actions, players, match_id, set_no, compact):
         with attack_tab:
             attacks = [a for a in selected if a['skill'] == 'Attacco']
             st.image(attack_image(actions=attacks), width=320 if compact else None)
-            st.caption(ATTACK_LEGEND + '. Freccia dalla partenza all’arrivo; coordinate grafiche, non distanze reali.')
+            st.caption('Blu: punto · Bianco: in gioco / negativo · Rosso: errore / murato. Freccia dalla partenza all’arrivo; coordinate grafiche, non distanze reali.')
             st.caption(f"Attacchi: {len(attacks)} · Senza traiettoria completa: {sum(not ((a.get('attack_path') or {}).get('start') and (a.get('attack_path') or {}).get('end')) for a in attacks)}")
         with reception_tab:
             receptions = [a for a in selected if a['skill'] == 'Ricezione']
@@ -1825,7 +1539,7 @@ def main():
                     st.caption('Partenza sulla rete per la prima linea; arretrata nella nostra seconda linea per gli attacchi da posto 1, 6 o 5. La posizione lungo la rete mantiene la direzione dell’alzata; è una convenzione grafica, non una misura reale.')
                 else:
                     st.caption('Nessuna alzata immediatamente precedente con punto: scegli partenza e arrivo: il secondo punto salva subito. Puoi cliccare anche fuori campo.')
-                st.caption(ATTACK_LEGEND + '. La freccia indica l’arrivo.')
+                st.caption('Blu: punto · Bianco: palla neutra / in gioco · Rosso: errore o attacco murato. La freccia indica l’arrivo.')
                 positions=['Partenza','Arrivo']
                 default=0 if not trajectory.get('start') else 1
                 target=st.radio('Punto da impostare',positions,index=default,horizontal=True,key='attack_target_' + state['body_nonce'] + str(state.get('attack_revision',0)))
@@ -2538,7 +2252,7 @@ def main():
                 attack_pid=st.selectbox('Giocatrice · traiettorie',attack_players + [None],format_func=lambda x:'Totale squadra' if x is None else label_player(players[x]),key='attack_summary_' + page)
                 attack_outcomes=st.multiselect('Esiti attacco da visualizzare',OUTCOMES['Attacco'],format_func=outcome_label,key='attack_outcomes_' + page)
                 attacks=[a for a in actions if (attack_pid is None or a['player_id']==attack_pid) and a['skill']=='Attacco' and (not attack_outcomes or a['outcome'] in attack_outcomes)]
-                st.caption(ATTACK_LEGEND + '. Le frecce collegano partenza e arrivo; le coordinate sono grafiche, non distanze reali.')
+                st.caption('Blu: punto · Bianco: in gioco · Rosso: errore / murato. Le frecce collegano partenza e arrivo; le coordinate sono grafiche, non distanze reali.')
                 image=attack_image(actions=attacks);st.image(image,use_container_width=True)
                 output=io.BytesIO();image.save(output,'PNG')
                 st.download_button('Scarica traiettorie PNG',output.getvalue(),'traiettorie_' + (attack_pid[:6] if attack_pid is not None else 'squadra') + '.png','image/png',key='attack_png_' + page)
@@ -2666,22 +2380,15 @@ def main():
         uploaded = st.file_uploader('Seleziona un backup JSON di questa app', type=['json'])
         if uploaded:
             try:
-                payload = json.loads(uploaded.getvalue().decode('utf-8-sig'))
+                imported = validate_data(json.loads(uploaded.getvalue().decode('utf-8-sig')))
             except Exception:
-                st.error('Il file selezionato non è un file JSON leggibile. Nessun dato è stato modificato.')
+                st.error('Questo file non è un backup valido e compatibile. Nessun dato è stato modificato.')
             else:
-                try:
-                    imported, fixes = import_backup(payload)
-                except Exception as error:
-                    st.error('Questo file non è un backup valido e compatibile con l’app. Nessun dato è stato modificato. Dettaglio: ' + str(error))
-                else:
-                    if fixes:
-                        st.info('Backup di una versione precedente adattato: ' + '; '.join(fixes) + '.')
-                    st.write(f"Backup: {imported['team']} · {len(imported['players'])} giocatrici · {len(imported['matches'])} partite · {len(imported['actions'])} azioni")
-                    confirm = st.checkbox('Confermo di voler sostituire i dati attuali con questo backup')
-                    if st.button('Ripristina definitivamente', disabled=not confirm):
-                        data = imported
-                        commit('Backup ripristinato.')
+                st.write(f"Backup: {imported['team']} · {len(imported['players'])} giocatrici · {len(imported['matches'])} partite · {len(imported['actions'])} azioni")
+                confirm = st.checkbox('Confermo di voler sostituire i dati attuali con questo backup')
+                if st.button('Ripristina definitivamente', disabled=not confirm):
+                    data = imported
+                    commit('Backup ripristinato.')
         st.caption('Questa app usa un file dati separato e non modifica i dati dell’app allenamenti. Pensata per un solo operatore alla volta; non per modifiche simultanee da più dispositivi.')
 
 
