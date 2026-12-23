@@ -423,8 +423,13 @@ def attack_start_from_setting(actions, match_id, set_no, attack_zone=None):
             'setting_id': recent['id']}
 
 
+ATTACK_COLORS = {'#': '#1676df', '+': '#ffffff', '-': '#79dbff', '/': '#ffba47', '=': '#d82525'}
+ATTACK_LEGEND = 'Blu #: punto · Bianco +: in gioco · Azzurro -: negativa · Giallo /: murato · Rosso =: errore'
+
+
 def attack_color(outcome):
-    return '#1676df' if outcome=='Punto' else ('#ffffff' if outcome in ('In gioco','Negativa (-)') else '#d82525')
+    # Il colore segue il simbolo dell’esito: anche gli esiti vecchi restano leggibili.
+    return ATTACK_COLORS.get(outcome_symbol(outcome), '#ffffff')
 
 
 def attack_image(path=None, outcome=None, actions=None):
@@ -569,6 +574,287 @@ def validate_data(data):
         if not isinstance(a.get('created'), str):
             raise ValueError('Data di registrazione mancante.')
     return data
+
+
+def _unit_point(value):
+    if not isinstance(value, dict):
+        return None
+    try:
+        x, y = float(value['x']), float(value['y'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if 0 <= x <= 1 and 0 <= y <= 1:
+        return {'x': x, 'y': y}
+    return None
+
+
+def _outcome_word(value):
+    return str(value).split('(')[0].strip().lower()
+
+
+def import_backup(payload):
+    """Legge anche i backup creati da versioni precedenti dell’app.
+
+    Ripara i campi che la validazione attuale rifiuterebbe (esiti con
+    etichette vecchie, traiettorie incomplete, formazioni parziali,
+    immagini di sfondo non più leggibili) e restituisce i dati ripuliti
+    insieme all’elenco delle correzioni applicate.
+    """
+    if not isinstance(payload, dict) or payload.get('version') != 1:
+        raise ValueError('il file non è un backup di Volley Statistiche.')
+    data_copy = copy.deepcopy(payload)
+    fixes = []
+
+    def fix(message):
+        if message not in fixes:
+            fixes.append(message)
+
+    if not isinstance(data_copy.get('team'), str) or not data_copy['team'].strip():
+        data_copy['team'] = 'La mia squadra'
+        fix('nome squadra mancante riportato al valore predefinito')
+    else:
+        data_copy['team'] = data_copy['team'].strip()
+    for key in ('players', 'matches', 'actions'):
+        if not isinstance(data_copy.get(key), list):
+            data_copy[key] = []
+            fix('la sezione ' + key + ' mancava ed è stata aggiunta vuota')
+
+    for key in ('players', 'matches', 'actions'):
+        seen = set()
+        kept = []
+        for item in data_copy[key]:
+            if not isinstance(item, dict):
+                fix('una voce non leggibile è stata scartata')
+                continue
+            ident = item.get('id')
+            if not isinstance(ident, str) or not ident.strip() or ident in seen:
+                ident = uid()
+                item['id'] = ident
+                fix('alcuni identificativi mancanti o duplicati sono stati rigenerati')
+            seen.add(ident)
+            kept.append(item)
+        data_copy[key] = kept
+
+    players = []
+    for p in data_copy['players']:
+        name = p.get('name')
+        if not isinstance(name, str) or not name.strip():
+            fix('una giocatrice senza nome è stata scartata')
+            continue
+        p['name'] = name.strip()
+        if p.get('role') not in ROLES:
+            p['role'] = 'Banda'
+            fix('un ruolo non riconosciuto è stato impostato su Banda')
+        try:
+            number = int(p.get('number'))
+        except (TypeError, ValueError):
+            number = 0
+        number = max(0, min(99, number))
+        if p.get('number') != number:
+            p['number'] = number
+            fix('alcuni numeri di maglia non validi sono stati corretti')
+        if type(p.get('active')) is not bool:
+            p['active'] = True if p.get('active') is None else bool(p.get('active'))
+            fix('lo stato delle giocatrici è stato riportato a attiva o archiviata')
+        players.append(p)
+    data_copy['players'] = players
+    player_ids = {p['id'] for p in players}
+    roles = {p['id']: p['role'] for p in players}
+
+    def score(value):
+        try:
+            return max(0, min(100, int(value)))
+        except (TypeError, ValueError):
+            return 0
+
+    matches = []
+    for m in data_copy['matches']:
+        if not isinstance(m.get('opponent'), str) or not m['opponent'].strip():
+            m['opponent'] = 'Avversaria'
+            fix('una partita senza avversaria è stata rinominata «Avversaria»')
+        else:
+            m['opponent'] = m['opponent'].strip()
+        try:
+            date.fromisoformat(str(m.get('date', ''))[:10])
+        except ValueError:
+            m['date'] = date.today().isoformat()
+            fix('una data non valida è stata sostituita con la data di oggi')
+        else:
+            m['date'] = str(m['date'])[:10]
+        for field in ('competition', 'notes'):
+            if not isinstance(m.get(field), str):
+                m[field] = ''
+        old_sets = m.get('sets')
+        good_sets = isinstance(old_sets, list) and len(old_sets) == 5 and all(isinstance(s, dict) for s in old_sets)
+        sets = []
+        for index in range(5):
+            s = old_sets[index] if isinstance(old_sets, list) and index < len(old_sets) and isinstance(old_sets[index], dict) else {}
+            sets.append({'us': score(s.get('us', 0)), 'them': score(s.get('them', 0)), 'played': bool(s.get('played', False))})
+        if not good_sets:
+            fix('i punteggi dei set sono stati completati a cinque set')
+        m['sets'] = sets
+        service = m.get('service')
+        if service is not None:
+            clean_service = {str(k): bool(v) for k, v in service.items() if str(k) in {'1', '2', '3', '4', '5'}} if isinstance(service, dict) else {}
+            if clean_service != service:
+                fix('lo stato del servizio è stato ripulito')
+            m['service'] = clean_service
+        clean_courts = {}
+        courts = m.get('courts')
+        if courts is not None:
+            if isinstance(courts, dict):
+                for set_key, court in courts.items():
+                    if str(set_key) not in {'1', '2', '3', '4', '5'} or not isinstance(court, dict):
+                        fix('una formazione non leggibile è stata rimossa')
+                        continue
+                    slots = {}
+                    used = set()
+                    for slot in (str(i) for i in range(1, 7)):
+                        pid = court.get(slot)
+                        if pid not in player_ids or pid in used:
+                            pid = None
+                        else:
+                            used.add(pid)
+                        slots[slot] = pid
+                    if slots != court:
+                        fix('alcune formazioni sono state ripulite da giocatrici mancanti o duplicate')
+                    clean_courts[str(set_key)] = slots
+            else:
+                fix('una formazione non leggibile è stata rimossa')
+            m['courts'] = clean_courts
+        links = m.get('libero_replacements')
+        if links is not None:
+            clean_links = {}
+            if isinstance(links, dict):
+                for set_key, pairs in links.items():
+                    if str(set_key) not in {'1', '2', '3', '4', '5'} or not isinstance(pairs, dict):
+                        continue
+                    court = clean_courts.get(str(set_key), {})
+                    kept_pairs = {}
+                    for lib, original in pairs.items():
+                        if (lib in player_ids and original in player_ids and roles.get(lib) == 'Libero'
+                                and roles.get(original) != 'Libero' and lib in court.values() and original not in court.values()):
+                            kept_pairs[lib] = original
+                    if kept_pairs or not pairs:
+                        clean_links[str(set_key)] = kept_pairs
+                    if kept_pairs != pairs:
+                        fix('alcuni collegamenti del libero non validi sono stati rimossi')
+            else:
+                fix('alcuni collegamenti del libero non validi sono stati rimossi')
+            m['libero_replacements'] = clean_links
+        matches.append(m)
+    data_copy['matches'] = matches
+    match_ids = {m['id'] for m in matches}
+    match_dates = {m['id']: m['date'] for m in matches}
+
+    actions = []
+    for a in data_copy['actions']:
+        skill = a.get('skill')
+        if skill not in OUTCOMES:
+            fix('alcune azioni con fondamentale sconosciuto sono state scartate')
+            continue
+        if a.get('match_id') not in match_ids:
+            fix('alcune azioni senza partita valida sono state scartate')
+            continue
+        if skill == 'Altro':
+            if a.get('player_id') is not None:
+                a['player_id'] = None
+                fix('alcune azioni di squadra avevano una giocatrice e sono state riportate al totale squadra')
+        elif a.get('player_id') not in player_ids:
+            fix('alcune azioni senza giocatrice valida sono state scartate')
+            continue
+        options = OUTCOMES[skill]
+        if a.get('outcome') not in options:
+            current = a.get('outcome')
+            candidates = [o for o in options if _outcome_word(o) == _outcome_word(current)]
+            if not candidates and outcome_symbol(current) != '=':
+                candidates = [o for o in options if outcome_symbol(o) == outcome_symbol(current)]
+            if not candidates:
+                fix('alcune azioni con esito non riconosciuto sono state scartate')
+                continue
+            a['outcome'] = candidates[0]
+            fix('alcuni esiti di versioni precedenti sono stati ricondotti all’esito equivalente più vicino')
+        try:
+            set_number = int(a.get('set'))
+        except (TypeError, ValueError):
+            set_number = 1
+        set_number = max(1, min(5, set_number))
+        if a.get('set') != set_number:
+            a['set'] = set_number
+            fix('alcuni set non validi sono stati corretti')
+        if not isinstance(a.get('created'), str):
+            a['created'] = match_dates[a['match_id']] + 'T00:00:00'
+            fix('ad alcune azioni è stata aggiunta la data della partita')
+        path = a.get('attack_path')
+        if path is not None:
+            start = _unit_point(path.get('start')) if isinstance(path, dict) else None
+            end = _unit_point(path.get('end')) if isinstance(path, dict) else None
+            if skill == 'Attacco' and start and end:
+                a['attack_path'] = {'start': start, 'end': end}
+            else:
+                a['attack_path'] = None
+                fix('alcune traiettorie d’attacco incomplete o non valide sono state rimosse')
+        if a.get('reception_point') is not None:
+            point = _unit_point(a.get('reception_point')) if skill == 'Ricezione' else None
+            if point is None:
+                fix('alcuni pallini di ricezione non validi sono stati rimossi')
+            a['reception_point'] = point
+        if a.get('set_point') is not None:
+            net = a.get('set_point')
+            clean_net = None
+            if skill == 'Palleggio' and isinstance(net, dict):
+                try:
+                    nx, ny = float(net['x']), float(net['y'])
+                    clean_net = {'x': min(max(nx, NET_BOUNDS[0]), NET_BOUNDS[2]),
+                                 'y': min(max(ny, NET_BOUNDS[1]), NET_BOUNDS[3])}
+                except (KeyError, TypeError, ValueError):
+                    clean_net = None
+            if clean_net != net:
+                fix('alcuni punti dell’alzata fuori dalla foto della rete sono stati riportati dentro i bordi o rimossi')
+            a['set_point'] = clean_net
+        if a.get('body_zone') is not None and a.get('body_zone') not in BODY_ZONES:
+            a['body_zone'] = None
+            fix('alcune zone del corpo non riconosciute sono state rimosse')
+        if a.get('body_point') is not None:
+            point = _unit_point(a.get('body_point'))
+            if point is None:
+                fix('alcuni punti sulla sagoma non validi sono stati rimossi')
+            a['body_point'] = point
+        actions.append(a)
+    data_copy['actions'] = actions
+
+    settings = data_copy.get('settings')
+    if not isinstance(settings, dict):
+        data_copy['settings'] = {}
+        settings = data_copy['settings']
+    for option in ('background_transparency', 'panel_opacity'):
+        if option in settings:
+            try:
+                value = max(0, min(100, int(settings[option])))
+            except (TypeError, ValueError):
+                settings.pop(option, None)
+            else:
+                if value != settings[option]:
+                    settings[option] = value
+                    fix('le percentuali di trasparenza sono state riportate tra 0 e 100')
+    image = settings.get('background')
+    if image is not None:
+        valid = isinstance(image, str) and len(image) <= 15000000
+        if valid and image:
+            try:
+                raw_image = base64.b64decode(image, validate=True)
+                from PIL import Image
+                with Image.open(io.BytesIO(raw_image)) as im:
+                    valid = im.format == 'JPEG' and im.width <= 2000 and im.height <= 2000
+                    im.verify()
+            except Exception:
+                valid = False
+        if not valid:
+            settings.pop('background', None)
+            fix('l’immagine di sfondo del backup non era leggibile ed è stata rimossa')
+
+    validate_data(data_copy)
+    return data_copy, fixes
 
 
 def load_data():
@@ -1088,8 +1374,8 @@ def live_detail_summary(actions, players, match_id, set_no, compact):
         with attack_tab:
             attacks = [a for a in selected if a['skill'] == 'Attacco']
             st.image(attack_image(actions=attacks), width=320 if compact else None)
-            st.caption('Blu: punto · Bianco: in gioco / negativo · Rosso: errore / murato. Freccia dalla partenza all’arrivo; coordinate grafiche, non distanze reali.')
-            st.caption(f"Attacchi: {len(attacks)} · Senza traiettoria completa: {sum(not (a.get('attack_path', {}).get('start') and a.get('attack_path', {}).get('end')) for a in attacks)}")
+            st.caption(ATTACK_LEGEND + '. Freccia dalla partenza all’arrivo; coordinate grafiche, non distanze reali.')
+            st.caption(f"Attacchi: {len(attacks)} · Senza traiettoria completa: {sum(not ((a.get('attack_path') or {}).get('start') and (a.get('attack_path') or {}).get('end')) for a in attacks)}")
         with reception_tab:
             receptions = [a for a in selected if a['skill'] == 'Ricezione']
             png, rows = reception_map(receptions)
@@ -1113,496 +1399,129 @@ def live_detail_summary(actions, players, match_id, set_no, compact):
                 st.info('Nessun palleggio nel periodo selezionato. Registra anche gli esiti senza coordinate: entrano comunque nelle statistiche.')
 
 
-# ======================= NUOVA INTERFACCIA =======================
-import math
-from html import escape as _esc
-from PIL import Image, ImageDraw, ImageFont
-
-VOTES = ['++', '+', '/', '-', '--']
-VOTE_BG = {'++': '#d92b1f', '+': '#e2621b', '/': '#eda32a', '-': '#f2cf63', '--': '#fbefc4'}
-VOTE_TEXT = {'++': 'perfetto', '+': 'positivo', '/': 'impreciso', '-': 'negativo', '--': 'errore'}
-VOTE_SCORE = {'++': 1.0, '+': 0.5, '/': 0.0, '-': -0.5, '--': -1.0}
-SKILL_ORDER = ['Battuta', 'Ricezione', 'Appoggio', 'Palleggio', 'Attacco', 'Muro', 'Difesa']
-SKILL_SHORT = {'Battuta': 'Bat', 'Ricezione': 'Ric', 'Appoggio': 'App', 'Palleggio': 'Pal',
-               'Attacco': 'Att', 'Muro': 'Mur', 'Difesa': 'Dif'}
-SKILL_METRIC = {'Battuta': 'Efficienza battuta %', 'Ricezione': 'Efficienza ricezione %',
-                'Appoggio': 'Efficienza appoggio %', 'Palleggio': 'Palleggio perfetto %',
-                'Attacco': 'Efficienza attacco %', 'Muro': 'Efficienza muro %',
-                'Difesa': 'Difesa positiva %'}
-WHEEL_SKILLS = ['Battuta', 'Attacco', 'Muro', 'Difesa', 'Appoggio', 'Ricezione', 'Palleggio']
-WHEEL_SECTOR = 360.0 / len(WHEEL_SKILLS)
-WHEEL_OUTER = 322.0
-WHEEL_INNER = 88.0
-SKILL_VOTE_OUTCOME = {
-    'Battuta': {'++': 'Ace', '+': 'In gioco', '/': 'Imprecisa (/)', '-': 'Negativa (-)', '--': 'Errore'},
-    'Ricezione': {'++': 'Perfetta (3)', '+': 'Positiva (2)', '/': 'Imprecisa (/)', '-': 'Negativa (1)', '--': 'Errore (0)'},
-    'Appoggio': {'++': 'Perfetta (3)', '+': 'Positiva (2)', '/': 'Imprecisa (/)', '-': 'Negativa (1)', '--': 'Errore (0)'},
-    'Palleggio': {'++': 'Perfetta (3)', '+': 'Positiva (2)', '/': 'Imprecisa (1)', '-': 'Negativa (1)', '--': 'Errore (0)'},
-    'Attacco': {'++': 'Punto', '+': 'In gioco', '/': 'Murato', '-': 'Negativa (-)', '--': 'Errore'},
-    'Muro': {'++': 'Punto', '+': 'Tocco utile', '/': 'Imprecisa (/)', '-': 'Negativa (-)', '--': 'Errore'},
-    'Difesa': {'++': 'Perfetta (3)', '+': 'Positiva', '/': 'Imprecisa (/)', '-': 'Negativa', '--': 'Errore (0)'},
-}
-ZONE_ORDER = ['4', '3', '2', '5', '6', '1']
-
-
-def _player_label(p):
-    return f"#{p['number']} · {p['name']} · {p['role']}" + (' (archiviata)' if not p['active'] else '')
-
-
-def _match_label(m):
-    return f"{date.fromisoformat(m['date']).strftime('%d/%m/%Y')} · {m['opponent']}"
-
-
-def vote_of(action):
-    vote = action.get('vote')
-    if vote in VOTES:
-        return vote
-    for value, outcome in SKILL_VOTE_OUTCOME.get(action.get('skill'), {}).items():
-        if outcome == action.get('outcome'):
-            return value
-    return '/'
-
-
-def action_score(action):
-    return VOTE_SCORE[vote_of(action)]
-
-
-def phase_of(action):
-    return 'Break Point' if action.get('service_before') else 'Ricezione-Punto'
-
-
-def show_pct(value, signed=True):
-    if value is None:
-        return '<span class="na">—</span>'
-    if signed:
-        cls = 'pos' if value > 0 else ('neg' if value < 0 else 'zero')
-        return f'<span class="{cls}">{value:+.0f}%</span>'
-    cls = 'pos' if value >= 50 else ('neg' if value < 30 else 'zero')
-    return f'<span class="{cls}">{value:.0f}%</span>'
-
-
-def efficiency_index(actions):
-    if not actions:
-        return None
-    return round(100 * sum(action_score(a) for a in actions) / len(actions), 1)
-
-
-def rating_index(actions):
-    if not actions:
-        return None
-    mean = sum(action_score(a) for a in actions) / len(actions)
-    return round((mean + 1) * 50, 0)
-
-
-def vote_counts(actions):
-    return Counter(vote_of(a) for a in actions)
-
-
-def _font(size, bold=True):
-    names = ['DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf']
-    roots = ['/usr/share/fonts/truetype/dejavu/', '/usr/share/fonts/dejavu/',
-             '/usr/share/fonts/TTF/', 'C:/Windows/Fonts/', 'C:/WINNT/Fonts/',
-             '/System/Library/Fonts/Supplemental/', '/Library/Fonts/']
-    alt = ['arialbd.ttf', 'Arial Bold.ttf', 'Arial.ttf', 'Helvetica.ttc', 'HelveticaBold.ttf']
-    extra = []
-    try:
-        import matplotlib
-        extra.append(os.path.join(os.path.dirname(matplotlib.__file__), 'mpl-data', 'fonts', 'ttf') + os.sep)
-    except Exception:
-        pass
-    try:
-        import PIL
-        extra.append(os.path.join(os.path.dirname(PIL.__file__), 'fonts') + os.sep)
-    except Exception:
-        pass
-    for root in list(roots) + extra:
-        for name in names + alt + ['DejaVuSans.ttf', 'Arial.ttf']:
-            path = os.path.join(root, name)
-            if os.path.exists(path):
-                try:
-                    return ImageFont.truetype(path, int(size))
-                except Exception:
-                    pass
-    try:
-        return ImageFont.load_default(size=int(size))
-    except TypeError:
-        return ImageFont.load_default()
-
-
-def _rotated_text(text, font, fill, stroke=None, stroke_width=0):
-    probe = Image.new('RGBA', (8, 8))
-    box = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font, stroke_width=stroke_width)
-    w = box[2] - box[0] + 16 + 2 * stroke_width
-    h = box[3] - box[1] + 16 + 2 * stroke_width
-    layer = Image.new('RGBA', (int(w), int(h)), (0, 0, 0, 0))
-    ImageDraw.Draw(layer).text((w / 2, h / 2), text, font=font, fill=fill, anchor='mm',
-                               stroke_width=stroke_width, stroke_fill=stroke)
-    return layer
-
-
-def wheel_image(number=None, surname=''):
-    key = ('wheel', number, surname)
-    return _memo(key, lambda: _wheel_image(number, surname))
-
-
-def _wheel_image(number=None, surname=''):
-    """Griglia radiale: settore = fondamentale, anello = voto."""
-    from PIL import Image, ImageDraw, ImageFont
-    SS, S, BASE = 2, 660, 880
-    k = S / BASE
-    px = lambda v: int(round(v * k * SS))
-    img = Image.new('RGBA', (S * SS, S * SS), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    c = S / 2 * SS
-    outer, inner = WHEEL_OUTER * k * SS, WHEEL_INNER * k * SS
-    step = (outer - inner) / 5
-    for i, vote in enumerate(VOTES):
-        radius = outer - step * i
-        draw.pieslice((c - radius, c - radius, c + radius, c + radius), 0, 360, fill=VOTE_BG[vote])
-    draw.ellipse((c - inner, c - inner, c + inner, c + inner), fill='#0c4a44')
-    sectors = len(WHEEL_SKILLS)
-    for kk in range(sectors):
-        angle = math.radians(-90 + WHEEL_SECTOR * kk)
-        draw.line([(c + inner * math.cos(angle), c + inner * math.sin(angle)),
-                   (c + outer * math.cos(angle), c + outer * math.sin(angle))],
-                  fill='#0a3a35', width=max(2, px(4)))
-    for i in range(6):
-        radius = outer - step * i
-        draw.ellipse((c - radius, c - radius, c + radius, c + radius), outline='#0a3a35', width=max(2, px(3)))
-    label_font = _font(px(27))
-    for kk, skill in enumerate(WHEEL_SKILLS):
-        angle = math.radians(-90 + WHEEL_SECTOR * kk + WHEEL_SECTOR / 2)
-        layer = _rotated_text(skill.upper(), label_font, '#ffffff', stroke='#03211f', stroke_width=max(2, px(3)))
-        dx, dy = -math.sin(angle), math.cos(angle)
-        if dx < 0:
-            dx, dy = -dx, -dy
-        phi = math.degrees(math.atan2(-dy, dx))
-        layer = layer.rotate(phi, resample=Image.BICUBIC, expand=True)
-        radius = outer + px(62)
-        img.alpha_composite(layer, (int(c + radius * math.cos(angle) - layer.width / 2),
-                                    int(c + radius * math.sin(angle) - layer.height / 2)))
-    if number is not None:
-        draw.text((c, c - px(16)), str(number), font=_font(px(66)), fill='white', anchor='mm')
-    if surname:
-        draw.text((c, c + px(46)), str(surname).upper()[:11], font=_font(px(19)), fill='#a9e7de', anchor='mm')
-    return img.resize((S, S), Image.LANCZOS)
-
-
-def wheel_choice(click, size=880):
-    """Coordinate del click -> (fondamentale, voto) oppure None."""
-    try:
-        width = float(click.get('width') or size)
-        height = float(click.get('height') or size)
-        x = float(click['x']) / width * size - size / 2
-        y = float(click['y']) / height * size - size / 2
-    except (KeyError, TypeError, ValueError, ZeroDivisionError):
-        return None
-    radius = math.hypot(x, y)
-    outer, inner = WHEEL_OUTER, WHEEL_INNER
-    if radius > outer or radius < inner:
-        return None
-    band = int((outer - radius) / ((outer - inner) / 5))
-    band = max(0, min(4, band))
-    angle = (math.degrees(math.atan2(y, x)) + 90) % 360
-    sector = int(angle // WHEEL_SECTOR) % len(WHEEL_SKILLS)
-    return WHEEL_SKILLS[sector], VOTES[band]
-
-
-def donut_html(actions, center, caption):
-    counts = vote_counts(actions)
-    total = sum(counts.values())
-    stops, walked = [], 0.0
-    for vote in VOTES:
-        number = counts.get(vote, 0)
-        if not number or not total:
-            continue
-        start = walked / total * 100
-        walked += number
-        stops.append(f'{VOTE_BG[vote]} {start:.2f}% {walked / total * 100:.2f}%')
-    background = 'conic-gradient(' + ','.join(stops) + ')' if stops else '#155f56'
-    return (f'<div class="vdonut" style="background:{background}">'
-            f'<div class="vdonut-in"><b>{center}</b><span>{caption}</span></div></div>')
-
-
-def vote_chips(actions, compact=False):
-    counts = vote_counts(actions)
-    parts = []
-    for vote in VOTES:
-        cls = 'vchip small' if compact else 'vchip'
-        parts.append(f'<span class="{cls}" style="background:{VOTE_BG[vote]};'
-                     f'{"color:#3a1a06" if vote in ("-", "--") else "color:#fff"}">{vote}'
-                     f'<i>{counts.get(vote, 0)}</i></span>')
-    return '<div class="vchips">' + ''.join(parts) + '</div>'
-
-
-_IMAGE_MEMO = {}
-
-
-def _memo(key, builder):
-    """Tiene in memoria le immagini gia' disegnate: nessun ridisegno a ogni rerun."""
-    try:
-        if key in _IMAGE_MEMO:
-            return _IMAGE_MEMO[key]
-        value = builder()
-        if len(_IMAGE_MEMO) > 96:
-            _IMAGE_MEMO.clear()
-        _IMAGE_MEMO[key] = value
-        return value
-    except TypeError:
-        return builder()
-
-
-def court_image(cells, width=300, net_label='RETE'):
-    key = ('court', width, net_label, tuple(sorted((str(k), tuple(map(str, v))) for k, v in cells.items())))
-    return _memo(key, lambda: _court_image(cells, width, net_label))
-
-
-def _court_image(cells, width=300, net_label='RETE'):
-    """Campo verticale con sei zone; cells = {zona: (testo, sottotesto, colore)}."""
-    from PIL import Image, ImageDraw
-    SS = 2
-    w, h = 300 * SS, 440 * SS
-    img = Image.new('RGB', (w, h), '#0f6f65')
-    draw = ImageDraw.Draw(img)
-    left, right = 18 * SS, w - 18 * SS
-    top, bottom = 54 * SS, h - 14 * SS
-    draw.rectangle((left, top, right, bottom), fill='#5c8f4a', outline='white', width=3 * SS)
-    middle = (top + bottom) / 2
-    draw.line((left, middle, right, middle), fill='white', width=3 * SS)
-    for i in (1, 2):
-        x = left + (right - left) * i / 3
-        draw.line((x, top, x, bottom), fill='#e9f4e4', width=1 * SS)
-    draw.rectangle((left, top - 8 * SS, right, top), fill='#062f2b')
-    draw.text(((left + right) / 2, top - 24 * SS), net_label, font=_font(13 * SS), fill='#bff0e7', anchor='mm')
-    cols = [left + (right - left) * (i + 0.5) / 3 for i in range(3)]
-    rows = [top + (middle - top) * 0.55, middle + (bottom - middle) * 0.55]
-    for index, zone in enumerate(['4', '3', '2', '5', '6', '1']):
-        cx, cy = cols[index % 3], rows[index // 3]
-        text, sub, colour = cells.get(zone, (zone, '', '#1c7a6f'))
-        r = 26 * SS
-        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=colour, outline='white', width=3 * SS)
-        draw.text((cx, cy), str(text), font=_font(20 * SS), fill='white', anchor='mm')
-        if sub:
-            draw.text((cx, cy + r + 10 * SS), str(sub)[:12], font=_font(11 * SS), fill='white', anchor='mm')
-        draw.text((cx + r - 2 * SS, cy - r + 2 * SS), zone, font=_font(11 * SS), fill='#d7fff7', anchor='mm')
-    return img
-
-
-def zone_map_image(rows, label='azioni'):
-    key = ('zone', label, tuple(sorted((str(k), tuple(v)) for k, v in rows.items())))
-    return _memo(key, lambda: _zone_map_image(rows, label))
-
-
-def _zone_map_image(rows, label='azioni'):
-    """Mappa di calore per zona: rows = {zona: (conteggio, efficienza)}."""
-    from PIL import Image, ImageDraw
-    SS = 2
-    w, h = 330 * SS, 430 * SS
-    img = Image.new('RGB', (w, h), '#0f6f65')
-    draw = ImageDraw.Draw(img)
-    left, right = 16 * SS, w - 16 * SS
-    top, bottom = 34 * SS, h - 16 * SS
-    draw.rectangle((left, top, right, bottom), fill='#5c8f4a', outline='white', width=3 * SS)
-    middle = (top + bottom) / 2
-    draw.line((left, middle, right, middle), fill='white', width=2 * SS)
-    draw.rectangle((left, top - 7 * SS, right, top), fill='#062f2b')
-    peak = max([value[0] for value in rows.values()] or [1]) or 1
-    cols = 3
-    cell_w = (right - left) / cols
-    cell_h = (bottom - top) / 2
-    for index, zone in enumerate(['4', '3', '2', '5', '6', '1']):
-        col, row = index % 3, index // 3
-        x0 = left + col * cell_w
-        y0 = top + row * cell_h
-        count, efficiency = rows.get(zone, (0, None))
-        alpha = 0 if not count else int(60 + 165 * count / peak)
-        draw.rectangle((x0 + 2, y0 + 2, x0 + cell_w - 2, y0 + cell_h - 2), fill=None,
-                       outline='#e8f6df', width=1 * SS)
-        if alpha:
-            overlay = Image.new('RGBA', (int(cell_w), int(cell_h)), (217, 43, 31, alpha))
-            img.paste(Image.alpha_composite(img.crop((int(x0), int(y0), int(x0 + cell_w), int(y0 + cell_h))).convert('RGBA'), overlay).convert('RGB'), (int(x0), int(y0)))
-        draw.text((x0 + 10 * SS, y0 + 9 * SS), 'Z' + zone, font=_font(13 * SS), fill='white', anchor='lt')
-        if count:
-            draw.text((x0 + cell_w / 2, y0 + cell_h / 2 - 6 * SS), str(count), font=_font(26 * SS), fill='white', anchor='mm')
-            if efficiency is not None:
-                draw.text((x0 + cell_w / 2, y0 + cell_h / 2 + 20 * SS), f'{efficiency:+.0f}%', font=_font(13 * SS), fill='#fff6d8', anchor='mm')
-    draw.text((w / 2, 16 * SS), label, font=_font(13 * SS), fill='#d6fff7', anchor='mm')
-    return img
-
-
-def table_html(headers, rows, extra=''):
-    head = ''.join(f'<th>{_esc(str(h))}</th>' for h in headers)
-    body = []
-    for index, row in enumerate(rows):
-        cls = 'odd' if index % 2 else 'even'
-        body.append(f'<tr class="{cls}">' + ''.join(f'<td>{cell}</td>' for cell in row) + '</tr>')
-    return (f'<div class="vtable-wrap"><table class="vtable {extra}">'
-            f'<thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody></table></div>')
-
-
-def theme_css():
-    return """<style>
-    .stApp {background:#12897e;color:#eafffb;}
-    [data-testid="stMainBlockContainer"],.block-container {padding:6.9rem .9rem 1.6rem!important;max-width:1560px;}
-    .stApp [data-testid="stHeader"] {background:transparent!important;pointer-events:none!important;}
-    .stApp [data-testid="stHeader"] > div {pointer-events:none!important;}
-    .stApp [data-testid="stToolbar"],.stApp [data-testid="stToolbar"] * {pointer-events:auto!important;}
-    .stApp [data-testid="stDecoration"] {display:none!important;}
-    .stApp [data-testid="stTabs"] [role="tab"] p,.stApp [data-testid="stTabs"] [role="tab"] div,
-    .stApp [data-testid="stTabs"] [role="tab"] span {color:#cdeee8!important;}
-    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] p,
-    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] div,
-    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] span {color:#ffffff!important;font-weight:700!important;}
-    [data-testid="stSidebar"],[data-testid="stSidebarContent"] {background:#0a4f48;}
-    [data-testid="stSidebar"] * {color:#e6fffb;}
-    [data-testid="stSidebar"] label,[data-testid="stSidebar"] label p,
-    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {color:#e6fffb!important;}
-    [data-testid="stSidebar"] [role="radiogroup"] label p {font-size:.9rem!important;}
-    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p {color:#bfeee6!important;}
-    [data-testid="stSidebar"] [role="radiogroup"] label {padding:.15rem .1rem;}
-    h1,h2,h3,h4 {color:#ffffff!important;}
-    .stApp p,.stApp label,.stApp span {font-size:.86rem;}
-    [data-testid="stVerticalBlock"] {gap:.35rem;}
-    [data-testid="stHorizontalBlock"] {gap:.55rem;}
-    .stApp button {background:#0d5b52;color:#eafffb;border:1px solid #2fa295;border-radius:8px;}
-    .stApp button:hover {background:#147a6d;color:#ffffff;border-color:#7fe3d5;}
-    .stApp button[kind="primary"],.stApp [data-testid="stBaseButton-primary"] {background:#d92b1f;border-color:#ff8a7a;color:#fff;}
-    .stApp [data-baseweb="select"]>div {background:#0d5b52;color:#eafffb;border-color:#2fa295;}
-    .stApp [data-baseweb="select"] input {color:#eafffb!important;}
-    .stApp input,.stApp textarea {background:#0b4f48!important;color:#eafffb!important;border-color:#2fa295!important;}
-    div[data-testid="stDialog"] {background:rgba(4,40,36,.62)!important;}
-    div[data-testid="stDialog"] > div {background:#0b5750!important;border:1px solid #2fa295;border-radius:14px;}
-    div[data-testid="stDialog"] section[role="dialog"] {background:transparent!important;}
-    .stApp [role="dialog"] {color:#eafffb!important;}
-    div[data-testid="stDialog"] h2,div[data-testid="stDialog"] p,div[data-testid="stDialog"] label,
-    div[data-testid="stDialog"] span {color:#eafffb;}
-    div[data-testid="stDialog"] [data-testid="stCaptionContainer"] * {color:#9fe0d5!important;}
-    div[data-testid="stDialog"] button[kind="secondary"] {background:#0d6157;color:#eafffb;}
-    .stApp [data-testid="stMetric"] {background:#0d5b52;border-left:4px solid #eda32a;border-radius:8px;padding:6px 10px;}
-    .stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stCaptionContainer"] * {color:#bfeee6!important;}
-    .stApp [data-testid="stExpander"] details {background:#0d5b52;border:1px solid #2fa295;border-radius:10px;}
-    .stApp [data-testid="stExpander"] summary p {color:#eafffb!important;}
-    .stApp [data-testid="stAlert"] {background:#0d5b52;color:#eafffb;border-radius:10px;}
-    .stApp [data-testid="stAlert"] p {color:#eafffb!important;}
-    .stApp [data-testid="stTabs"] {margin-top:12px;}
-    .stApp [data-testid="stTabs"] [data-baseweb="tab-list"] {gap:6px;padding-top:8px;padding-bottom:2px;}
-    .stApp [data-testid="stTabs"] button {background:transparent;border:none;color:#bfeee6;padding:.35rem .3rem .6rem;font-size:.85rem;}
-    .stApp [data-testid="stTabs"] button[aria-selected="true"] {color:#ffffff!important;border-bottom:3px solid #eda32a;border-radius:0;}
-    .stApp [data-testid="stTabs"] button p,.stApp [data-testid="stTabs"] button div,
-    .stApp [data-testid="stTabs"] button span {color:#cdeee8!important;}
-    .stApp [data-testid="stTabs"] button[aria-selected="true"] p,
-    .stApp [data-testid="stTabs"] button[aria-selected="true"] span,
-    .stApp [data-testid="stTabs"] button[aria-selected="true"] div {color:#ffffff!important;font-weight:700!important;}
-    .stApp [data-testid="stTabs"] [role="tab"] p,.stApp [data-testid="stTabs"] [role="tab"] div,
-    .stApp [data-testid="stTabs"] [role="tab"] span {color:#cdeee8!important;}
-    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] p,
-    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] div,
-    .stApp [data-testid="stTabs"] [role="tab"][aria-selected="true"] span {color:#ffffff!important;font-weight:700!important;}
-    .stApp [data-testid="stTabs"] [class*="SelectionIndicator"] {background:#eda32a!important;}
-    .stApp [data-testid="stTabs"] button:hover p {color:#ffffff!important;}
-
-    /* ---------- intestazione punteggio ---------- */
-    .scorebar {display:flex;align-items:center;justify-content:space-between;gap:10px;background:#0b5750;
-        border:1px solid #2fa295;border-radius:14px;padding:8px 16px;margin-bottom:6px;}
-    .scorebar .team {flex:1;font-weight:700;letter-spacing:.04em;color:#eafffb;font-size:.95rem;}
-    .scorebar .team.opp {text-align:right;}
-    .scorebar .score {display:flex;align-items:center;gap:10px;font-size:2.1rem;font-weight:800;line-height:1;}
-    .scorebar .score b {background:#083f39;border-radius:10px;padding:2px 14px;min-width:56px;text-align:center;}
-    .scorebar .score i {font-style:normal;color:#8fd8ce;}
-    .scorebar .sub {font-size:.7rem;color:#9fe0d5;letter-spacing:.08em;text-transform:uppercase;}
-
-    /* ---------- campo ---------- */
-    .st-key-court {background:#0f7d72;border:1px solid #2fa295;border-radius:16px;padding:10px 12px 6px;}
-    [class*="st-key-c_"] button,[class*="st-key-lib_"] button {
-        border-radius:50%!important;width:84px!important;height:84px!important;min-height:84px!important;
-        padding:0!important;font-size:1.5rem!important;font-weight:800!important;line-height:1!important;
-        background:#e0392a!important;color:#fff!important;border:3px solid #fff!important;
-        box-shadow:0 5px 0 rgba(0,0,0,.22)!important;}
-    [class*="st-key-lib_"] button {background:#f5b731!important;color:#3d2a00!important;}
-    [class*="st-key-c_"] button p,[class*="st-key-lib_"] button p {font-size:1.45rem!important;font-weight:800!important;line-height:1!important;}
-    [class*="st-key-bench_"] button p,[class*="st-key-benchlib_"] button p {font-size:1.05rem!important;font-weight:800!important;line-height:1!important;}
-    [class*="st-key-c_"] button:hover,[class*="st-key-lib_"] button:hover {filter:brightness(1.08);}
-    .court-name {text-align:center;font-size:.74rem;color:#eafffb;margin:-4px 0 6px;line-height:1.2;}
-    .court-name span {display:block;color:#93d8cc;font-size:.63rem;letter-spacing:.06em;}
-    .net {display:flex;align-items:center;justify-content:center;gap:8px;margin:-2px 0 6px;}
-    .net:before,.net:after {content:"";flex:1;height:0;border-top:5px solid #062f2b;}
-    .net span {font-size:.9rem;}
-    .netline {height:0;border-top:2px solid #ffffff;opacity:.5;margin:10px 6px 14px;}
-    .rotlabel {text-align:center;font-size:.76rem;letter-spacing:.06em;color:#cdf3ec;padding-top:.45rem;}
-    [class*="st-key-bench_"] button,[class*="st-key-benchlib_"] button {
-        border-radius:50%!important;width:50px!important;height:50px!important;min-height:50px!important;
-        padding:0!important;font-weight:800!important;font-size:1rem!important;
-        background:#e0392a!important;color:#fff!important;border:2px solid #fff!important;}
-    [class*="st-key-benchlib_"] button {background:#f5b731!important;color:#3d2a00!important;}
-    .vpanel {background:#0b5750;border:1px solid #2fa295;border-radius:14px;padding:8px 10px;}
-    .vpanel-title {font-size:.72rem;letter-spacing:.12em;text-transform:uppercase;color:#9fe0d5;margin:0 0 8px;}
-    .flash {background:#eda32a;color:#3a2400;border-radius:10px;padding:6px 12px;font-weight:700;font-size:.85rem;margin-bottom:4px;}
-
-    /* ---------- tabelle ---------- */
-    .vtable-wrap {overflow-x:auto;border-radius:12px;border:1px solid #2fa295;}
-    table.vtable {width:100%;border-collapse:collapse;font-size:.8rem;background:#0b5750;}
-    table.vtable th {background:#083f39;color:#bfeee6;font-weight:600;text-align:center;padding:7px 8px;font-size:.7rem;
-        letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;}
-    table.vtable th:first-child,table.vtable td:first-child {text-align:left;}
-    table.vtable td {padding:6px 8px;text-align:center;color:#eafffb;border-top:1px solid #16695f;white-space:nowrap;}
-    table.vtable tr.odd td {background:#0d6157;}
-    table.vtable tr:hover td {background:#14776b;}
-    .pos {color:#7ff0b2;font-weight:700;}
-    .neg {color:#ff9a8c;font-weight:700;}
-    .zero {color:#e8f7f2;}
-    .na {color:#6fb4a9;}
-    .shirt {display:inline-block;min-width:26px;height:26px;line-height:26px;border-radius:50%;
-        background:#e0392a;color:#fff;font-weight:800;font-size:.78rem;text-align:center;margin-right:6px;}
-    .shirt.lib {background:#f5b731;color:#3d2a00;}
-    .role {color:#8fd8ce;font-size:.68rem;margin-left:4px;}
-
-    /* ---------- grafici ---------- */
-    .vchips {display:flex;flex-wrap:wrap;gap:5px;margin:6px 0;}
-    .vchip {display:inline-flex;align-items:center;gap:5px;border-radius:6px;padding:2px 7px;font-weight:800;font-size:.78rem;}
-    .vchip i {font-style:normal;font-weight:600;opacity:.85;font-size:.72rem;}
-    .vchip.small {font-size:.68rem;padding:1px 5px;}
-    .vdonut {width:132px;height:132px;border-radius:50%;display:flex;align-items:center;justify-content:center;
-        box-shadow:inset 0 0 0 1px rgba(255,255,255,.15);}
-    .vdonut-in {width:88px;height:88px;border-radius:50%;background:#0b5750;display:flex;flex-direction:column;
-        align-items:center;justify-content:center;text-align:center;}
-    .vdonut-in b {font-size:1.22rem;color:#fff;line-height:1;}
-    .vdonut-in span {font-size:.6rem;color:#9fe0d5;text-transform:uppercase;letter-spacing:.05em;margin-top:2px;}
-    .phase {background:#0b5750;border:1px solid #2fa295;border-radius:14px;padding:10px;display:flex;gap:12px;align-items:center;margin-bottom:10px;}
-    .phase h4 {margin:0 0 4px;font-size:.85rem;letter-spacing:.06em;text-transform:uppercase;color:#cdf3ec;}
-    .phase .big {font-size:1.5rem;font-weight:800;}
-    .phase .lbl {font-size:.7rem;color:#9fe0d5;}
-    .strip {display:flex;gap:6px;flex-wrap:wrap;}
-    .strip div {background:#0d6157;border:1px solid #1d7d70;border-radius:8px;padding:4px 8px;text-align:center;min-width:58px;}
-    .strip b {display:block;font-size:1rem;}
-    .strip span {font-size:.62rem;color:#9fe0d5;text-transform:uppercase;}
-    .srcline {display:flex;align-items:center;gap:8px;background:#0d6157;border:1px solid #1d7d70;border-radius:9px;padding:5px 9px;margin-bottom:4px;}
-    .srcline .name {flex:1;font-size:.8rem;}
-    .srcline .num {font-weight:800;min-width:26px;text-align:right;}
-    .revbar {display:flex;height:9px;border-radius:5px;overflow:hidden;background:#083f39;min-width:120px;}
-    .legend {display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:.72rem;color:#bfeee6;margin:6px 0 2px;}
-    .legend span.note {margin-left:4px;}
-    .dlg-head {font-size:1rem;font-weight:800;color:#fff;}
-    .dlg-head span {display:block;font-size:.72rem;font-weight:500;color:#9fe0d5;}
-    .hint {background:#0b5750;border:1px dashed #2fa295;border-radius:10px;padding:8px 10px;font-size:.75rem;color:#cdf3ec;}
-    </style>"""
-
-
 def main():
     import streamlit as st
     import pandas as pd
 
     st.set_page_config(page_title='Volley Statistiche', page_icon='🏐', layout='wide')
-    st.markdown(theme_css(), unsafe_allow_html=True)
+    compact = st.sidebar.toggle('Grafica compatta', value=True, key='compact_layout')
+    click_width = 320 if compact else 'stretch'
+    if compact:
+        st.markdown("""<style>
+        .stMainBlockContainer,.block-container{padding-top:.45rem!important;padding-bottom:.55rem!important;padding-left:1rem!important;padding-right:1rem!important;}
+        .stApp h1{font-size:1.35rem!important;margin:.25rem 0!important;}
+        .stApp h2{font-size:1.15rem!important;margin:.2rem 0!important;}
+        .stApp h3{font-size:1rem!important;margin:.15rem 0!important;}
+        .stApp p,.stApp label{font-size:.82rem;}
+        .stApp [data-testid="stVerticalBlock"]{gap:.25rem;}
+        .stApp [data-testid="stMetric"]{padding:5px!important;}
+        .stApp [data-testid="stMetricValue"]{font-size:1.2rem!important;}
+        .stApp [data-testid="stAlert"]{padding:.35rem .6rem!important;}
+        .stApp h1,.stApp h2,.stApp h3{padding:.3em .65em!important;}
+        .stApp [data-testid="stButton"] button{min-height:1.8rem;padding:.1rem .4rem;font-size:.82rem;}
+        .stDialog [data-testid="stVerticalBlock"]{gap:.25rem;}
+        [data-testid="stDialog"] [data-testid="stVerticalBlock"]{gap:.25rem!important;}
+        [data-testid="stDialog"] h3{font-size:1rem!important;margin:.1rem!important;}
+        [data-testid="stDialog"] p,[data-testid="stDialog"] label{font-size:.82rem!important;}
+        [data-testid="stCaptionContainer"]{font-size:.76rem!important;}
+        [data-testid="stHorizontalBlock"]{gap:.6rem!important;}
+        [data-testid="stSidebar"] [data-testid="stVerticalBlock"]{gap:.3rem!important;}
+        </style>""", unsafe_allow_html=True)
 
-    if 'data' not in st.session_state:
-        try:
-            st.session_state['data'] = load_data()
-        except Exception:
-            st.error('Non riesco a leggere il file dati. Per sicurezza non lo sovrascrivo. Controlla il file oppure recupera una copia di backup prima di riavviare.')
-            st.stop()
-    data = st.session_state['data']
+    static_dir = APP_DIR / 'static'
+    static_dir.mkdir(exist_ok=True)
+    brush_file = static_dir / 'pennellata_rossa.png'
+    brush_raw = base64.b64decode(BRUSH_PNG)
+    if not brush_file.exists() or hashlib.sha256(brush_file.read_bytes()).digest() != hashlib.sha256(brush_raw).digest():
+        brush_file.write_bytes(brush_raw)
 
-    def commit(message='', point_popup=None):
+    if not st.get_option('server.enableStaticServing'):
+        st.warning('Per mostrare la pennellata allegata aggiungi la configurazione inclusa e riavvia l’app.')
+    # Palette della foto di riferimento, con testo ad alto contrasto.
+    st.markdown("""<style>
+    .stApp {background:#179a8a;color:#073e39;}
+    [data-testid="stMainBlockContainer"] {background:rgba(64,178,168,.80);border-radius:12px;padding-top:2rem;padding-bottom:2rem;}
+    [data-testid="stSidebar"],[data-testid="stSidebarContent"] {background:#40b2a8;color:#073e39;border-right:2px solid #087f74;}
+    [role="dialog"] {background:#d8f1ec;color:#073e39;}
+    .stApp label,.stApp [data-testid="stWidgetLabel"],
+    .stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"],
+    .stApp [data-testid="stMetricValue"],.stApp [data-testid="stMarkdownContainer"] {color:#073e39!important;}
+    .stApp button [data-testid="stMarkdownContainer"] {color:inherit!important;}
+    .stApp button {color:#073e39;background:#b9e4de;border-color:#087f74;}
+    .stApp button:hover {background:#ffba47;color:#073e39;border-color:#b97c15;}
+    .stApp button[kind="primary"],.stApp [data-testid="stBaseButton-primary"] {color:white;background:#d92f25;border-color:#ac281e;}
+    .stApp button[kind="primary"]:hover,.stApp [data-testid="stBaseButton-primary"]:hover {background:#b92720;color:white;}
+    .stApp input,.stApp textarea {color:#073e39!important;background:#f0faf7!important;caret-color:#073e39;}
+    .stApp [data-baseweb="select"]>div {background:#e4f5f0;color:#073e39;border-color:#087f74;}
+    .stApp [data-baseweb="select"] input {background:transparent!important;}
+    .stApp [data-testid="stExpander"] details {background:rgba(185,228,222,.94);border-color:#087f74;}
+    .stApp [data-testid="stMetric"] {background:rgba(185,228,222,.95);border-left:4px solid #ffba47;border-radius:8px;padding:12px;}
+    .stApp [data-testid="stAlert"] {color:#073e39;}
+    .stApp a {color:#073e39;text-decoration:underline;}
+    .stApp h1,.stApp h2,.stApp h3,.stApp h4 {
+        position:relative;isolation:isolate;display:inline-block;
+        padding:.65em 1.05em .7em .85em;margin-top:.55em;margin-bottom:.55em;
+        color:#ffe45c!important;line-height:1.3;max-width:100%;overflow-wrap:anywhere;
+        text-shadow:0 1px 2px #4d060b,1px 0 1px #4d060b,-1px 0 1px #4d060b;
+    }
+    .stApp h1::before,.stApp h2::before,.stApp h3::before,.stApp h4::before {
+        content:"";position:absolute;inset:-20% -3%;z-index:-1;
+        background:url("app/static/pennellata_rossa.png") center/100% 100% no-repeat;
+
+    }
+    .stApp h1 *,.stApp h2 *,.stApp h3 *,.stApp h4 * {color:#ffe45c!important;}
+    /* Pulsante del menu in alto: trasparente in tutti gli stati. */
+    [data-testid="stHeader"] {background:transparent!important;}
+    [data-testid="stSidebarCollapsedControl"],
+    [data-testid="stSidebarCollapsedControl"] button,
+    [data-testid="stSidebarCollapseButton"],
+    [data-testid="stSidebarCollapseButton"] button,
+    [data-testid="collapsedControl"],
+    [data-testid="collapsedControl"] button,
+    [data-testid="stExpandSidebarButton"],
+    [data-testid="stExpandSidebarButton"]:hover,
+    [data-testid="stSidebarCollapsedControl"] button:hover,
+    [data-testid="stSidebarCollapseButton"] button:hover {
+        background:transparent!important;border-color:transparent!important;
+        box-shadow:none!important;color:#073e39!important;
+    }
+    .stApp [data-testid="stToolbar"] button {background:transparent!important;box-shadow:none!important;}
+
+    </style>""", unsafe_allow_html=True)
+
+    st.markdown("""<style>
+    .stApp [data-testid="stCaptionContainer"],
+    .stApp [data-testid="stCaptionContainer"] *,
+    .stApp [data-testid="stWidgetLabel"],
+    .stApp [data-testid="stWidgetLabel"] *,
+    .stApp [data-testid="stMetricLabel"],
+    .stApp [data-testid="stMetricLabel"] *,
+    .stApp [data-testid="stMetricValue"],
+    .stApp [data-testid="stMetricValue"] *,
+    .stApp [data-testid="stMarkdownContainer"] p,
+    .stApp [data-testid="stMarkdownContainer"] li,
+    .stApp [data-testid="stMarkdownContainer"] small,
+    .stApp [data-testid="stAlert"] p,
+    [data-testid="stDialog"] [data-testid="stCaptionContainer"] * {
+        color:#000000!important;opacity:1!important;
+        text-shadow:0 1px 2px rgba(255,255,255,.9);
+    }
+    .stApp [data-testid="stCaptionContainer"] {font-weight:600;}
+    .stApp button [data-testid="stMarkdownContainer"] p {
+        color:inherit!important;text-shadow:none!important;
+    }
+    .stApp h1 *,.stApp h2 *,.stApp h3 *,.stApp h4 * {
+        color:#ffe45c!important;text-shadow:0 1px 2px rgba(0,0,0,.7);
+    }
+    </style>""", unsafe_allow_html=True)
+
+    try:
+        data = load_data()
+    except Exception:
+        st.error('Non riesco a leggere il file dati. Per sicurezza non lo sovrascrivo. Controlla il file oppure recupera una copia di backup prima di riavviare.')
+        st.stop()
+
+    def commit(message='Dati salvati.', point_popup=None):
         try:
             save_data(data)
         except Exception:
@@ -1626,792 +1545,32 @@ def main():
     background = settings.get('background')
     background_transparency = settings.get('background_transparency', 15)
     panel_opacity = max(65, settings.get('panel_opacity', 80))
+    st.markdown('<style>[data-testid="stMainBlockContainer"]{background:rgba(64,178,168,' + str(panel_opacity / 100) + ');}</style>', unsafe_allow_html=True)
     if background:
-        if st.session_state.get('bg_len') != len(background):
-            raw = base64.b64decode(background)
-            static_dir = APP_DIR / 'static'
-            static_dir.mkdir(exist_ok=True)
-            background_file = static_dir / 'background.jpg'
-            if not background_file.exists() or hashlib.sha256(background_file.read_bytes()).digest() != hashlib.sha256(raw).digest():
-                background_file.write_bytes(raw)
-            st.session_state['bg_len'] = len(background)
-            st.session_state['bg_digest'] = hashlib.sha256(raw).hexdigest()[:12]
+        raw = base64.b64decode(background)
+        static_dir = APP_DIR / 'static'
+        static_dir.mkdir(exist_ok=True)
+        background_file = static_dir / 'background.jpg'
+        if not background_file.exists() or hashlib.sha256(background_file.read_bytes()).digest() != hashlib.sha256(raw).digest():
+            background_file.write_bytes(raw)
         if st.get_option('server.enableStaticServing'):
-            digest = st.session_state.get('bg_digest') or ''
+            digest = hashlib.sha256(raw).hexdigest()[:12]
             alpha = background_transparency / 100
-            st.markdown('<style>.stApp{background:linear-gradient(rgba(18,137,126,' + str(alpha) +
-                        '),rgba(18,137,126,' + str(alpha) + ')),url("app/static/background.jpg?v=' + digest +
-                        '") center/cover fixed;}</style>', unsafe_allow_html=True)
-
+            st.markdown('<style>.stApp{background:linear-gradient(rgba(23,154,138,' + str(alpha) + '),rgba(23,154,138,' + str(alpha) + ')),url("app/static/background.jpg?v=' + digest + '") center/cover fixed;}</style>', unsafe_allow_html=True)
+        else:
+            st.sidebar.warning('Per mostrare lo sfondo aggiungi la configurazione inclusa e riavvia l’app.')
     players = {p['id']: p for p in data['players']}
     matches = {m['id']: m for m in data['matches']}
     sorted_matches = sorted(data['matches'], key=lambda m: m['date'], reverse=True)
+    st.title('🏐 Volley Statistiche')
+    st.caption('Solo partite · statistiche individuali e di squadra · salvataggio locale')
+    if 'flash' in st.session_state:
+        st.success(st.session_state.pop('flash'))
+    page = st.sidebar.radio('Sezioni', ['Panoramica', 'Rosa', 'Partite', 'Rilevazione live', 'Analisi e confronti', 'Assistente statistiche', 'Backup e impostazioni'])
+    st.sidebar.info(data['team'])
+    st.sidebar.caption('Nessuna sezione allenamenti. Non sono richieste chiavi API.')
 
-    # ------------------------------------------------------------ componenti
-    def scorebar(score, serving, set_no, match):
-        dot = '' if serving else 'ricezione'
-        return f'''<div class="scorebar">
-            <div class="team">{_esc(data['team'])}<div class="sub">Set {set_no} · {'in battuta' if serving else 'in ricezione'}</div></div>
-            <div class="score"><b>{score['us']}</b><i>:</i><b>{score['them']}</b></div>
-            <div class="team opp">{_esc(match['opponent'])}<div class="sub">{match_result(match)}</div></div>
-        </div>'''
-
-    def match_card(match, all_actions):
-        rows = []
-        for number, s in enumerate(match['sets'], 1):
-            times = [a['created'] for a in all_actions if a['match_id'] == match['id'] and a['set'] == number]
-            duration = '—'
-            if len(times) > 1:
-                try:
-                    start, end = datetime.fromisoformat(min(times)), datetime.fromisoformat(max(times))
-                    seconds = int((end - start).total_seconds())
-                    if 0 <= seconds < 8 * 3600:
-                        duration = (f'{seconds // 3600}h {seconds % 3600 // 60:02d}m' if seconds >= 3600
-                                    else f'{seconds // 60:02d}:{seconds % 60:02d}')
-                except ValueError:
-                    pass
-            state = 'concluso' if s['played'] else ('in corso' if s['us'] or s['them'] else '—')
-            rows.append(f'<tr><td>Set {number}</td><td>{s["us"]} – {s["them"]}</td><td>{duration}</td><td>{state}</td></tr>')
-        body = ''.join(rows)
-        return f'''<div class="vpanel" style="margin-bottom:8px">
-            <div style="display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;align-items:center">
-                <div style="font-size:1.1rem;font-weight:800">{_esc(data['team'])} <span style="color:#8fd8ce">vs</span> {_esc(match['opponent'])}</div>
-                <div style="font-size:.8rem;color:#bfeee6">Data {date.fromisoformat(match['date']).strftime('%d/%m/%Y')}
-                · {_esc(match['competition'] or 'competizione non indicata')} · risultato {match_result(match)}</div>
-            </div>
-            <table class="vtable" style="margin-top:6px;max-width:520px"><thead><tr><th>Set</th><th>Punti</th><th>Durata</th><th>Stato</th></tr></thead><tbody>{body}</tbody></table>
-        </div>'''
-
-    # ------------------------------------------------------------ rilevazione
-    def live_page():
-        if not matches:
-            st.info('Crea la prima partita nella sezione Partite, poi torna qui per la rilevazione.')
-            return
-        head = st.columns([2.6, 1.0, 1.6])
-        mid = head[0].selectbox('Partita', [m['id'] for m in sorted_matches],
-                                format_func=lambda x: label_match(matches[x]), key='live_match_sel',
-                                label_visibility='collapsed')
-        m = matches[mid]
-        open_sets = [i for i in range(1, 6) if not m['sets'][i - 1]['played']]
-        set_no = head[1].selectbox('Set', [1, 2, 3, 4, 5], index=(open_sets[0] if open_sets else 5) - 1,
-                                   format_func=lambda x: 'Set ' + str(x), key='live_set_' + mid,
-                                   label_visibility='collapsed')
-        court = court_for(m, set_no)
-        score = m['sets'][set_no - 1]
-        if st.session_state.get('flash'):
-            st.markdown(f'<div class="flash">✓ {_esc(st.session_state["flash"])}</div>', unsafe_allow_html=True)
-        st.markdown(scorebar(score, service_for(m, set_no), set_no, m), unsafe_allow_html=True)
-
-        adjust = st.columns([1, 1, 1, 1, 6])
-        for column, (side, delta, text) in zip(adjust, [('us', 1, '＋ noi'), ('us', -1, '－ noi'),
-                                                        ('them', 1, '＋ avv'), ('them', -1, '－ avv')]):
-            if column.button(text, key=f'score_{side}{delta}_{mid}{set_no}', use_container_width=True):
-                score[side] = max(0, min(100, score[side] + delta))
-                score['played'] = False
-                commit(f'Punteggio aggiornato: {score["us"]}–{score["them"]}.')
-
-        def zone_of(pid):
-            return next((z for z, value in court.items() if value == pid), None)
-
-        def record_action(pid, skill, outcome, vote=None, **details):
-            if m.get('finished') or m['sets'][set_no - 1]['played']:
-                st.warning('Set o partita chiusi. Riapri prima di registrare altre azioni.')
-                return False
-            side = point_side(skill, outcome)
-            if side == 'us' and any(value is None for value in court.values()):
-                st.warning('Completa le sei posizioni prima di registrare un punto vinto.')
-                return False
-            if side and m['sets'][set_no - 1][side] >= 100:
-                st.warning('Il punteggio ha raggiunto il limite consentito.')
-                return False
-            action = {'id': uid(), 'match_id': mid, 'set': int(set_no), 'player_id': pid,
-                      'skill': skill, 'outcome': outcome,
-                      'vote': vote or vote_of({'skill': skill, 'outcome': outcome}),
-                      'created': datetime.now().isoformat(timespec='seconds'),
-                      'body_zone': details.get('body_zone'), 'body_point': details.get('body_point'),
-                      'set_point': details.get('set_point'), 'reception_point': details.get('reception_point'),
-                      'attack_path': details.get('attack_path'),
-                      'target_player_id': details.get('target_player_id'),
-                      'target_zone': details.get('target_zone')}
-            enrich_action_context(data['actions'], action, court)
-            apply_live_event(m, action)
-            data['actions'].append(action)
-            for key in ('pending_action', 'wheel_player', 'detail_path', 'detail_event', 'bench_player'):
-                st.session_state.pop(key, None)
-            message = f'{skill} · {action["vote"]} · {outcome}'
-            if action.get('rotated'):
-                message += ' · punto nostro, rotazione oraria'
-            elif side == 'us':
-                message += ' · punto nostro, restiamo in battuta'
-            elif side == 'them':
-                message += ' · punto avversario'
-            commit(message)
-            return True
-
-        def start_action(pid, skill, vote):
-            outcome = SKILL_VOTE_OUTCOME[skill][vote]
-            if st.session_state.get('capture_details') and skill in ('Attacco', 'Ricezione', 'Palleggio'):
-                st.session_state['pending_action'] = {'player_id': pid, 'skill': skill, 'vote': vote, 'outcome': outcome}
-                st.session_state.pop('wheel_player', None)
-                st.session_state.pop('detail_path', None)
-                st.rerun()
-            else:
-                record_action(pid, skill, outcome, vote)
-
-        @st.dialog('Registra azione', width='small')
-        def wheel_dialog(pid):
-            p = players[pid]
-            st.markdown(f'<div class="dlg-head">#{p["number"]} · {_esc(p["name"])}'
-                        f'<span>{p["role"]} · zona {zone_of(pid) or "panchina"} · set {set_no}</span></div>',
-                        unsafe_allow_html=True)
-            surname = p['name'].split()[-1] if p['name'].split() else ''
-            try:
-                from streamlit_image_coordinates import streamlit_image_coordinates
-            except ImportError:
-                st.image(wheel_image(p['number'], surname), width=420)
-                st.warning('Per usare la griglia serve il componente di click sulle immagini: aggiorna le dipendenze con requirements.txt.')
-            else:
-                click = streamlit_image_coordinates(wheel_image(p['number'], surname), width=390,
-                                                    key='wheel_' + pid + '_' + str(set_no), cursor='pointer')
-                if click:
-                    event = click.get('unix_time', str(click))
-                    if st.session_state.get('wheel_event') != event:
-                        st.session_state['wheel_event'] = event
-                        choice = wheel_choice(click)
-                        if choice:
-                            start_action(pid, choice[0], choice[1])
-            st.markdown('<div class="legend">' + ''.join(
-                f'<span class="vchip small" style="background:{VOTE_BG[v]};'
-                f'{"color:#3a1a06" if v in ("-", "--") else "color:#fff"}">{v}</span>'
-                for v in VOTES) + '<span>anello esterno = ++ perfetto · centro = -- errore</span></div>',
-                unsafe_allow_html=True)
-            st.caption('Settori in senso orario dall’alto: ' + ' · '.join(WHEEL_SKILLS) +
-                       '. Un click sul settore registra subito il fondamentale con quel voto.')
-            if st.button('Annulla', use_container_width=True, key='wheel_cancel'):
-                st.session_state.pop('wheel_player', None)
-                st.rerun()
-
-        @st.dialog('Inserisci in campo', width='small')
-        def bench_dialog(pid):
-            p = players[pid]
-            st.markdown(f'<div class="dlg-head">#{p["number"]} · {_esc(p["name"])}'
-                        f'<span>{p["role"]}</span></div>', unsafe_allow_html=True)
-            st.caption('Scegli la zona: se è occupata, le due giocatrici si scambiano.')
-            columns = st.columns(3)
-            for index, zone in enumerate(['1', '2', '3', '4', '5', '6']):
-                occupied = court[zone]
-                text = f'Zona {zone}' + (f' · {players[occupied]["number"]}' if occupied else '')
-                if columns[index % 3].button(text, key='ins_' + zone + '_' + pid, use_container_width=True):
-                    try:
-                        place_player(m, set_no, pid, zone, players)
-                    except ValueError as error:
-                        st.warning(str(error))
-                    else:
-                        st.session_state.pop('bench_player', None)
-                        commit(f'{p["name"]} in zona {zone}.')
-            if st.button('Annulla', use_container_width=True, key='bench_cancel'):
-                st.session_state.pop('bench_player', None)
-                st.rerun()
-
-        @st.dialog('Dettaglio azione', width='large')
-        def detail_dialog():
-            pending = st.session_state['pending_action']
-            skill, vote, outcome = pending['skill'], pending['vote'], pending['outcome']
-            p = players[pending['player_id']]
-            st.markdown(f'<div class="dlg-head">#{p["number"]} · {_esc(p["name"])}'
-                        f'<span>{skill} · {vote} · {outcome}</span></div>', unsafe_allow_html=True)
-            try:
-                from streamlit_image_coordinates import streamlit_image_coordinates
-            except ImportError:
-                streamlit_image_coordinates = None
-            pid = pending['player_id']
-            if skill == 'Attacco':
-                path = st.session_state.setdefault('detail_path', {})
-                if not path.get('start'):
-                    automatic = attack_start_from_setting(data['actions'], mid, set_no, zone_of(pid))
-                    if automatic:
-                        path['start'] = automatic['start']
-                target = st.radio('Punto da impostare', ['Partenza', 'Arrivo'], horizontal=True,
-                                  index=0 if not path.get('start') else 1, key='detail_target')
-                st.caption('Clicca il campo: il secondo punto salva l’azione.')
-                if streamlit_image_coordinates is None:
-                    st.image(attack_image(path, outcome), use_container_width=True)
-                else:
-                    clicked = streamlit_image_coordinates(attack_image(path, outcome), width=420,
-                                                          key='detail_attack_' + str(st.session_state.get('detail_path')),
-                                                          cursor='crosshair')
-                    if clicked and st.session_state.get('detail_event') != clicked.get('unix_time'):
-                        st.session_state['detail_event'] = clicked.get('unix_time')
-                        point = reception_point_from_click(clicked)
-                        if point:
-                            path['start' if target == 'Partenza' else 'end'] = point
-                            if path.get('start') and path.get('end'):
-                                record_action(pid, skill, outcome, vote, attack_path=copy.deepcopy(path))
-                                return
-                            st.rerun()
-            elif skill == 'Ricezione':
-                st.caption('Clicca dove è arrivata la palla: si salva subito.')
-                if streamlit_image_coordinates is None:
-                    st.image(reception_photo(None, outcome), width=260)
-                else:
-                    clicked = streamlit_image_coordinates(reception_photo(None, outcome), width=260,
-                                                          key='detail_reception', cursor='crosshair')
-                    if clicked and st.session_state.get('detail_event') != clicked.get('unix_time'):
-                        st.session_state['detail_event'] = clicked.get('unix_time')
-                        point = reception_point_from_click(clicked)
-                        if point:
-                            record_action(pid, skill, outcome, vote, reception_point=point)
-                            return
-            else:
-                destination = st.selectbox('Destinataria dell’alzata', [None] + list(players),
-                                           format_func=lambda x: 'Non indicata' if x is None else label_player(players[x]),
-                                           key='detail_target_player')
-                zones = [None, '1', '2', '3', '4', '5', '6']
-                default_zone = zones.index(zone_of(destination)) if destination and zone_of(destination) else 0
-                zone = st.selectbox('Zona di destinazione', zones, index=default_zone,
-                                    format_func=lambda x: 'Non indicata' if x is None else 'Posto ' + x,
-                                    key='detail_target_zone')
-                st.caption('Clicca il punto dell’alzata sulla rete: si salva subito.')
-                if streamlit_image_coordinates is None:
-                    st.image(net_image(None, outcome=outcome), width=320)
-                else:
-                    clicked = streamlit_image_coordinates(net_image(None, outcome=outcome), width=320,
-                                                          key='detail_net', cursor='crosshair')
-                    if clicked and st.session_state.get('detail_event') != clicked.get('unix_time'):
-                        st.session_state['detail_event'] = clicked.get('unix_time')
-                        point = net_point_from_click(clicked)
-                        if point:
-                            record_action(pid, skill, outcome, vote, set_point=point,
-                                          target_player_id=destination, target_zone=zone)
-                            return
-                        st.warning('Clicca tra le due bande bianche della rete.')
-            if st.button('Salva senza dettaglio', use_container_width=True, key='detail_skip'):
-                record_action(pid, skill, outcome, vote)
-            if st.button('Annulla', use_container_width=True, key='detail_cancel'):
-                st.session_state.pop('pending_action', None)
-                st.rerun()
-
-        left, center, right = st.columns([1.05, 2.9, 1.4], gap='small')
-        with left:
-            st.markdown('<div class="vpanel-title" style="margin:2px 0 14px">Panchina</div>', unsafe_allow_html=True)
-            bench_players = [p for p in data['players'] if p['active'] and p['id'] not in court.values()]
-            if bench_players:
-                columns = st.columns(2)
-                for index, p in enumerate(bench_players):
-                    with columns[index % 2]:
-                        prefix = 'benchlib_' if p['role'] == 'Libero' else 'bench_'
-                        if st.button(str(p['number']), key=prefix + p['id'], help=label_player(p)):
-                            st.session_state['bench_player'] = p['id']
-                        st.markdown('<div style="height:4px"></div>', unsafe_allow_html=True)
-            else:
-                st.caption('Nessuna giocatrice fuori dal campo.')
-            st.caption('Tocca un numero per inserirla o scambiarla.')
-
-        with center:
-            opponents = st.columns(2)
-            if opponents[0].button('Punto avversario', key='pt_them_' + mid + str(set_no), use_container_width=True):
-                record_action(None, 'Altro', 'Errore squadra')
-            if opponents[1].button('Errore avversario', key='pt_us_' + mid + str(set_no), use_container_width=True):
-                record_action(None, 'Altro', 'Punto squadra')
-            with st.container(key='court'):
-                st.markdown('<div class="net"><span>🏐</span></div>', unsafe_allow_html=True)
-                for row in (['4', '3', '2'], ['5', '6', '1']):
-                    columns = st.columns(3)
-                    for column, zone in zip(columns, row):
-                        with column:
-                            pid = court[zone]
-                            if pid:
-                                libero = players[pid]['role'] == 'Libero'
-                                prefix = 'lib_' if libero else 'c_'
-                                if st.button(str(players[pid]['number']),
-                                             key=prefix + mid + '_' + str(set_no) + '_' + zone,
-                                             help=label_player(players[pid])):
-                                    st.session_state['wheel_player'] = pid
-                                st.markdown(f'<div class="court-name">{_esc(players[pid]["name"].split()[-1])}'
-                                            f'<span>zona {zone}</span></div>', unsafe_allow_html=True)
-                            else:
-                                st.button('·', key='empty_' + mid + str(set_no) + '_' + zone, disabled=True)
-                                st.markdown(f'<div class="court-name">libera<span>zona {zone}</span></div>',
-                                            unsafe_allow_html=True)
-                    if row[0] == '4':
-                        st.markdown('<div class="netline"></div>', unsafe_allow_html=True)
-            rotation = st.columns([1, 2.2, 1])
-            if rotation[0].button('↺', key='rot_ccw_' + mid + str(set_no), use_container_width=True):
-                correct_court_rotation(m, set_no, 1, 1)
-                commit('Giro corretto in senso antiorario.')
-            rotation[1].markdown('<div class="rotlabel">Rotazione manuale</div>', unsafe_allow_html=True)
-            if rotation[2].button('↷', key='rot_cw_' + mid + str(set_no), use_container_width=True):
-                correct_court_rotation(m, set_no, -1, 1)
-                commit('Giro corretto in senso orario.')
-
-        with right:
-            cells = {}
-            for zone in ['4', '3', '2', '5', '6', '1']:
-                pid = court[zone]
-                if pid:
-                    colour = '#f5b731' if players[pid]['role'] == 'Libero' else '#e0392a'
-                    cells[zone] = (players[pid]['number'], players[pid]['name'].split()[-1][:9], colour)
-            st.image(court_image(cells, net_label='RETE'), use_container_width=True)
-            st.caption(('Noi in battuta' if service_for(m, set_no) else 'Noi in ricezione') +
-                       f' · Set {set_no} · {score["us"]}–{score["them"]}')
-            match_actions = [a for a in data['actions'] if a['match_id'] == mid]
-            if match_actions:
-                last = match_actions[-1]
-                who = players[last['player_id']]['name'] if last.get('player_id') else 'Squadra'
-                st.markdown(f'<div class="srcline"><span class="name">{_esc(who)}'
-                            f'<br><span style="color:#9fe0d5">{last["skill"]} · {vote_of(last)} · {_esc(last["outcome"])}</span>'
-                            f'</span><span class="num">{last["created"][11:16]}</span></div>', unsafe_allow_html=True)
-                if st.button('Annulla ultima azione', key='undo_last_' + mid, use_container_width=True):
-                    revert_live_event(m, last)
-                    data['actions'] = [a for a in data['actions'] if a['id'] != last['id']]
-                    commit('Ultima azione annullata.')
-            with st.expander('Chiudi set o partita'):
-                actions_close = st.columns(2)
-                if actions_close[0].button('Chiudi set ' + str(set_no), key='close_set_' + mid + str(set_no),
-                                           disabled=m['sets'][set_no - 1]['played'], use_container_width=True):
-                    try:
-                        close_live_set(m, int(set_no))
-                    except ValueError as error:
-                        st.warning(str(error))
-                    else:
-                        commit('Set chiuso.')
-                if actions_close[1].button('Chiudi partita', key='close_match_' + mid,
-                                           disabled=bool(m.get('finished')), use_container_width=True):
-                    try:
-                        close_live_match(m)
-                    except ValueError as error:
-                        st.warning(str(error))
-                    else:
-                        commit('Partita chiusa.')
-                if st.button('Riapri set e partita', key='reopen_' + mid + str(set_no), use_container_width=True):
-                    m['sets'][set_no - 1]['played'] = False
-                    m['finished'] = False
-                    commit('Set e partita riaperti.')
-            with st.expander('Registro azioni del set'):
-                visible = [a for a in data['actions'] if a['match_id'] == mid and a['set'] == set_no]
-                if not visible:
-                    st.caption('Nessuna azione in questo set.')
-                else:
-                    for a in reversed(visible[-6:]):
-                        who = players[a['player_id']]['name'] if a.get('player_id') else 'Squadra'
-                        st.markdown(f'<div class="srcline"><span class="name">{a["created"][11:16]} · {_esc(who)}'
-                                    f'<br><span style="color:#9fe0d5">{a["skill"]} · {vote_of(a)}</span></span>'
-                                    f'<span class="num">{a["vote"] if a.get("vote") else ""}</span></div>',
-                                    unsafe_allow_html=True)
-                    ids = {a['id']: a for a in visible}
-                    chosen = st.selectbox('Azione', list(ids), format_func=lambda x: f'{ids[x]["created"][11:16]} · '
-                                          f'{ids[x]["skill"]} · {ids[x]["outcome"]}', key='reg_' + mid + str(set_no))
-                    action = ids[chosen]
-                    new_vote = st.selectbox('Nuovo voto', VOTES, index=VOTES.index(vote_of(action)),
-                                            key='regvote_' + chosen)
-                    columns = st.columns(2)
-                    if columns[0].button('Salva voto', key='regsave_' + chosen, use_container_width=True):
-                        revert_live_event(m, action)
-                        action['vote'] = new_vote
-                        action['outcome'] = SKILL_VOTE_OUTCOME[action['skill']][new_vote]
-                        apply_live_event(m, action)
-                        commit('Azione corretta; statistiche ricalcolate.')
-                    if columns[1].button('Elimina', key='regdel_' + chosen, use_container_width=True):
-                        revert_live_event(m, action)
-                        data['actions'] = [a for a in data['actions'] if a['id'] != chosen]
-                        commit('Azione eliminata.')
-            with st.expander('Correggi i giri di più zone'):
-                steps = st.selectbox('Scatti', [1, 2, 3, 4, 5], key='rot_steps_' + mid + str(set_no))
-                columns = st.columns(2)
-                if columns[0].button('↶ Antiorario', key='rot_many_ccw_' + mid, use_container_width=True):
-                    correct_court_rotation(m, set_no, 1, steps)
-                    commit('Giri corretti.')
-                if columns[1].button('↷ Orario', key='rot_many_cw_' + mid, use_container_width=True):
-                    correct_court_rotation(m, set_no, -1, steps)
-                    commit('Giri corretti.')
-                if st.button('Annulla ultima correzione', key='rot_undo_' + mid,
-                             disabled=not m.get('rotation_corrections', {}).get(str(set_no)),
-                             use_container_width=True):
-                    try:
-                        undo_court_correction(m, set_no)
-                    except ValueError as error:
-                        st.warning(str(error))
-                    else:
-                        commit('Correzione annullata.')
-            with st.expander('🎙️ Inserimento vocale'):
-                st.caption('Esempio: “sette ricezione perfetta”. Nessun ascolto continuo.')
-                try:
-                    from vosk import Model, SetLogLevel
-                    voice_ready = True
-                except ImportError:
-                    voice_ready = False
-                    st.info('Installa le dipendenze vocali dal file requirements incluso e riavvia.')
-                if voice_ready and not voice_model_ready():
-                    if st.button('Scarica il modello italiano', key='voice_model'):
-                        try:
-                            with st.spinner('Scarico il modello…'):
-                                download_voice_model()
-                        except Exception:
-                            st.warning('Download non riuscito.')
-                        else:
-                            st.rerun()
-                if voice_ready:
-                    recording = st.audio_input('Registra', sample_rate=16000, key='voice_audio_' + mid + str(set_no))
-                    text_key = 'voice_text_' + mid + str(set_no)
-                    if st.button('Trascrivi', key='transcribe_' + mid + str(set_no),
-                                 disabled=recording is None or not voice_model_ready()):
-                        try:
-                            @st.cache_resource(show_spinner=False)
-                            def cached_voice_model():
-                                SetLogLevel(-1)
-                                return Model(str(APP_DIR / 'modello_voce'))
-                            with st.spinner('Ascolto la frase…'):
-                                text = transcribe_voice_audio(recording.getvalue(), cached_voice_model())
-                            if text:
-                                st.session_state[text_key] = text
-                            else:
-                                st.warning('Non ho riconosciuto parole.')
-                        except Exception:
-                            st.warning('Trascrizione non riuscita.')
-                    voice_text = st.text_input('Comando', key=text_key, label_visibility='collapsed',
-                                               placeholder='es. sette ricezione perfetta')
-                    command = None
-                    if voice_text.strip():
-                        try:
-                            command = parse_voice_action(voice_text, players)
-                        except ValueError as error:
-                            st.warning(str(error))
-                        else:
-                            st.caption(f'{command["skill"]} · {command["outcome"]}')
-                    if st.button('Registra comando', key='voice_save_' + mid + str(set_no), type='primary',
-                                 disabled=command is None, use_container_width=True):
-                        vote = vote_of({'skill': command['skill'], 'outcome': command['outcome']})
-                        record_action(command['player_id'], command['skill'], command['outcome'], vote)
-
-        if st.session_state.get('wheel_player'):
-            wheel_dialog(st.session_state['wheel_player'])
-        if st.session_state.get('pending_action'):
-            detail_dialog()
-        if st.session_state.get('bench_player'):
-            bench_dialog(st.session_state['bench_player'])
-
-    # ------------------------------------------------------------ statistiche
-    def groups_card(chosen, actions):
-        '''Riepilogo di più partite: una riga per ogni partita inserita, anche senza azioni.'''
-        rows = []
-        for index, mid in enumerate(chosen, 1):
-            match = matches[mid]
-            own = [a for a in actions if a['match_id'] == mid]
-            own_all = [a for a in data['actions'] if a['match_id'] == mid]
-            played = [s for s in match['sets'] if s['played']]
-            sets_txt = ' · '.join(f'{s["us"]}-{s["them"]}' for s in played) or '—'
-            rows.append([f'<b>{_esc(match["opponent"])}</b>',
-                         date.fromisoformat(match['date']).strftime('%d/%m/%y'),
-                         _esc(match.get('competition') or '—'),
-                         match_result(match), sets_txt,
-                         len(own_all), len(own),
-                         show_pct(efficiency_index(own)) if own else '<span class="na">—</span>',
-                         (f'{rating_index(own):.0f}' if own else '<span class="na">—</span>')])
-        total = statistics(actions)
-        body = ''.join(('<tr class="odd">' if i % 2 else '<tr>') + ''.join(f'<td>{c}</td>' for c in row) + '</tr>'
-                       for i, row in enumerate(rows))
-        return f'''<div class="vpanel" style="margin-bottom:8px">
-            <div style="display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;align-items:center">
-                <div style="font-size:1.1rem;font-weight:800">{_esc(data['team'])}
-                    <span style="color:#8fd8ce">·</span> {len(chosen)} partite</div>
-                <div style="font-size:.8rem;color:#bfeee6">{len(actions)} azioni nell’ambito scelto
-                    · punti {total['Punti rilevati']} · errori {total['Errori / attacchi murati']}
-                    · efficienza {show_pct(efficiency_index(actions))} · valutazione {rating_index(actions):.0f}</div>
-            </div>
-            <table class="vtable" style="margin-top:8px"><thead><tr><th>Avversaria</th><th>Data</th><th>Competizione</th>
-            <th>Risultato</th><th>Set</th><th>Azioni</th><th>Nell’ambito</th><th>Eff</th><th>Val</th></tr></thead>
-            <tbody>{body}</tbody></table>
-        </div>'''
-
-    def stats_page():
-        if not matches:
-            st.info('Crea una partita e registra le prime azioni: qui compaiono le statistiche.')
-            return
-        all_ids = [x['id'] for x in sorted_matches]
-        if 'stats_pick' not in st.session_state:
-            st.session_state['stats_pick'] = 'TUTTE'
-        pick = st.session_state['stats_pick']
-        stale = False
-        if isinstance(pick, str) and pick != 'TUTTE':
-            stale = pick not in all_ids
-        elif isinstance(pick, tuple):
-            stale = not set(pick).intersection(all_ids)
-        if stale:
-            pick = st.session_state['stats_pick'] = 'TUTTE'
-
-        st.markdown('<div class="vpanel-title" style="margin:6px 0 6px">Scegli le partite da analizzare</div>',
-                    unsafe_allow_html=True)
-        quick_ids = all_ids[:8]
-        quick = st.columns([1.05] + [1.45] * len(quick_ids))
-        if quick[0].button('Tutte le partite', key='pick_all', use_container_width=True,
-                           type='primary' if pick == 'TUTTE' else 'secondary'):
-            st.session_state['stats_pick'] = 'TUTTE'
-            st.rerun()
-        for column, mid in zip(quick[1:], quick_ids):
-            match = matches[mid]
-            label = date.fromisoformat(match['date']).strftime('%d/%m') + ' · ' + match['opponent'][:12]
-            if column.button(label, key='pick_' + mid, use_container_width=True,
-                             type='primary' if pick == mid else 'secondary',
-                             help=label_match(match)):
-                st.session_state['stats_pick'] = mid
-                st.rerun()
-        if len(all_ids) > len(quick_ids):
-            st.caption('Altre partite disponibili nella sezione “Più partite insieme”.')
-
-        with st.expander('Più partite insieme e filtro set', expanded=False):
-            if pick == 'TUTTE':
-                default_many = list(all_ids)
-            elif isinstance(pick, tuple):
-                default_many = [mid for mid in all_ids if mid in pick]
-            else:
-                default_many = [pick]
-            signature = str(abs(hash(tuple(default_many))) % 99991)
-            many = st.multiselect('Partite da analizzare', all_ids, default=default_many,
-                                  format_func=lambda x: label_match(matches[x]),
-                                  key='stats_multi_' + signature)
-            set_choice = st.selectbox('Set', ['Tutti'] + [1, 2, 3, 4, 5],
-                                      format_func=lambda x: 'Tutti i set' if x == 'Tutti' else 'Set ' + str(x),
-                                      key='stats_set_' + signature)
-            if len(many) > 1:
-                st.session_state['stats_pick'] = tuple(many)
-            elif len(many) == 1:
-                st.session_state['stats_pick'] = many[0]
-            else:
-                st.session_state['stats_pick'] = 'TUTTE'
-
-        pick = st.session_state['stats_pick']
-        if pick == 'TUTTE':
-            chosen = list(all_ids)
-        elif isinstance(pick, tuple):
-            chosen = [mid for mid in all_ids if mid in pick]
-        else:
-            chosen = [pick]
-        actions = [a for a in data['actions'] if a['match_id'] in set(chosen) and
-                   (set_choice == 'Tutti' or a['set'] == set_choice)]
-        st.caption(f'Stai analizzando {len(chosen)} partite · {len(actions)} azioni')
-        if len(chosen) == 1:
-            st.markdown(match_card(matches[chosen[0]], data['actions']), unsafe_allow_html=True)
-        else:
-            st.markdown(groups_card(chosen, actions), unsafe_allow_html=True)
-        with st.expander(f'Elenco di tutte le partite inserite ({len(all_ids)})', expanded=False):
-            rows = []
-            for index, mid in enumerate(all_ids, 1):
-                match = matches[mid]
-                own = [a for a in data['actions'] if a['match_id'] == mid]
-                played = [x for x in match['sets'] if x['played']]
-                rows.append([str(index), date.fromisoformat(match['date']).strftime('%d/%m/%Y'),
-                             _esc(match['opponent']), _esc(match.get('competition') or '—'),
-                             match_result(match),
-                             ' · '.join(f'{x["us"]}-{x["them"]}' for x in played) or '—',
-                             len(own),
-                             show_pct(efficiency_index(own)) if own else '<span class="na">—</span>',
-                             (f'{rating_index(own):.0f}' if own else '<span class="na">—</span>'),
-                             'sì' if mid in chosen else 'no'])
-            st.markdown(table_html(['#', 'Data', 'Avversaria', 'Competizione', 'Risultato', 'Set',
-                                    'Azioni', 'Eff', 'Val', 'Nell’analisi'], rows),
-                        unsafe_allow_html=True)
-            st.caption('Qui compaiono tutte le partite salvate. Usa i pulsanti in alto per scegliere '
-                       'quale partita analizzare.')
-
-        st.markdown('<div style="height:6px"></div>', unsafe_allow_html=True)
-        tabs = st.tabs(['Valutazioni giocatrici', 'Efficienza attacco', 'Fondamentali', 'Tabelle complete'])
-
-        with tabs[0]:
-            lineup = {pid for mmid in chosen for court in matches[mmid].get('courts', {}).values()
-                      for pid in court.values() if pid}
-            rows = []
-            totals = []
-            for p in sorted(data['players'], key=lambda x: x['number']):
-                pa = [a for a in actions if a.get('player_id') == p['id']]
-                if not pa and p['id'] not in lineup:
-                    continue
-                stats = statistics(pa)
-                shirt = (f'<span class="shirt{" lib" if p["role"] == "Libero" else ""}">{p["number"]}</span>'
-                         f'{_esc(p["name"])}<span class="role">{p["role"]}</span>')
-                cells = [shirt, show_pct(efficiency_index(pa)),
-                         (f'{rating_index(pa):.0f}' if pa else '<span class="na">—</span>'),
-                         stats['Punti rilevati'], stats['Errori / attacchi murati'], len(pa)]
-                for skill in SKILL_ORDER:
-                    subset = [a for a in pa if a['skill'] == skill]
-                    cells.append(show_pct(statistics(subset)[SKILL_METRIC[skill]]) if subset else '<span class="na">—</span>')
-                rows.append(cells)
-            squad = statistics(actions)
-            squad_cells = ['<b>Squadra</b>', show_pct(efficiency_index(actions)),
-                           (f'{rating_index(actions):.0f}' if actions else '<span class="na">—</span>'),
-                           squad['Punti rilevati'], squad['Errori / attacchi murati'], len(actions)]
-            for skill in SKILL_ORDER:
-                subset = [a for a in actions if a['skill'] == skill]
-                squad_cells.append(show_pct(statistics(subset)[SKILL_METRIC[skill]]) if subset else '<span class="na">—</span>')
-            rows.append(squad_cells)
-            st.markdown(table_html(['Giocatrice', 'Eff', 'Val', 'Pt', 'Err', 'Az'] +
-                                   [SKILL_SHORT[s] for s in SKILL_ORDER], rows), unsafe_allow_html=True)
-            st.caption('Eff = somma dei voti (++ 1, + 0,5, / 0, - −0,5, -- −1) per azione, in percentuale: può essere negativa. '
-                       'Val = media dei voti portata su 100. Pt = punti (ace, attacchi punto, muri punto). Err = errori e attacchi murati. '
-                       'Le colonne dei fondamentali sono le efficienze già usate dall’app: Ricezione (perfette − errori)/ricezioni, '
-                       'Attacco (punti − errori − murati)/attacchi, Palleggio = alzate perfette, Muro (punti − errori)/muri, Difesa = difese positive.')
-            st.markdown(vote_chips(actions), unsafe_allow_html=True)
-
-        with tabs[1]:
-            by_id = {a['id']: a for a in data['actions']}
-
-            def setter_of(action):
-                setting = by_id.get(action.get('setting_id'))
-                return setting.get('player_id') if setting else None
-
-            setters = sorted({setter_of(a) for a in actions if a['skill'] == 'Attacco' and setter_of(a)},
-                             key=lambda pid: players[pid]['number'])
-            filters = st.columns(4)
-            setter = filters[0].selectbox('Palleggiatore', [None] + setters,
-                                          format_func=lambda x: 'Tutti' if x is None else label_player(players[x]),
-                                          key='atk_setter')
-            posto = filters[1].selectbox('Posto di partenza', ['Tutti'] + ZONE_ORDER, key='atk_zone')
-            grouping = filters[2].selectbox('Raggruppa per', ['Giocatore', 'Zona di partenza', 'Zona di arrivo', 'Esito'],
-                                            key='atk_group')
-            phase_filter = filters[3].selectbox('Fase', ['Tutte', 'Break Point', 'Ricezione-Punto'], key='atk_phase')
-            attacks = [a for a in actions if a['skill'] == 'Attacco']
-            if setter:
-                attacks = [a for a in attacks if setter_of(a) == setter]
-            if posto != 'Tutti':
-                attacks = [a for a in attacks if str(a.get('attack_zone')) == posto]
-            if phase_filter != 'Tutte':
-                attacks = [a for a in attacks if phase_of(a) == phase_filter]
-            panels = st.columns(2)
-            for column, phase in zip(panels, ['Break Point', 'Ricezione-Punto']):
-                subset = [a for a in attacks if phase_of(a) == phase]
-                stats = statistics(subset)
-                efficiency = stats['Efficienza attacco %']
-                with column:
-                    st.markdown(f'<div class="phase">' +
-                                donut_html(subset, '—' if efficiency is None else f'{efficiency:+.0f}%', 'efficienza') +
-                                f'<div><h4>{phase}</h4><div class="big">{len(subset)} attacchi</div>'
-                                f'<div class="lbl">{stats["Punti attacco"]} punti · {stats["Errori attacco"]} errori · '
-                                f'{stats["Attacchi murati"]} murati</div>'
-                                f'<div class="strip">' + ''.join(
-                                    f'<div style="border-color:{VOTE_BG[v]}"><b>{vote_counts(subset).get(v, 0)}</b>'
-                                    f'<span>{v}</span></div>' for v in VOTES) + '</div></div></div>',
-                                unsafe_allow_html=True)
-            st.caption('Fase Break Point: azioni giocate mentre eravamo in battuta. Fase Ricezione-Punto: azioni in ricezione. '
-                       'Il colore dell’anello segue i voti (++ perfetto … -- errore).')
-            groups = {}
-            for a in attacks:
-                if grouping == 'Giocatore':
-                    key = players[a['player_id']]['name'] if a.get('player_id') else 'Non attribuito'
-                elif grouping == 'Zona di partenza':
-                    key = 'Posto ' + str(a.get('attack_zone') or '—')
-                elif grouping == 'Zona di arrivo':
-                    end = (a.get('attack_path') or {}).get('end')
-                    key = 'Arrivo segnato' if end else 'Arrivo non segnato'
-                else:
-                    key = a['outcome']
-                groups.setdefault(key, []).append(a)
-            rows = []
-            for key in sorted(groups):
-                subset = groups[key]
-                stats = statistics(subset)
-                rows.append([_esc(str(key)), len(subset), stats['Punti attacco'], stats['Errori attacco'],
-                             stats['Attacchi murati'], show_pct(stats['Efficienza attacco %']), vote_chips(subset, compact=True)])
-            if rows:
-                st.markdown(table_html(['Gruppo', 'Attacchi', 'Punti', 'Errori', 'Murati', 'Eff', 'Voti'], rows),
-                            unsafe_allow_html=True)
-            else:
-                st.info('Nessun attacco nei filtri selezionati.')
-
-        with tabs[2]:
-            filters = st.columns(4)
-            skill = filters[0].selectbox('Fondamentale', SKILL_ORDER, key='fun_skill')
-            tipo = filters[1].selectbox('Tipo / esito', ['Tutti'] + OUTCOMES[skill], key='fun_tipo_' + skill,
-                                        format_func=lambda x: 'Tutti' if x == 'Tutti' else outcome_label(x))
-            vote = filters[2].selectbox('Voto', ['Tutti'] + VOTES, key='fun_vote')
-            who = filters[3].selectbox('Giocatrice', [None] + list(players),
-                                       format_func=lambda x: 'Tutte' if x is None else label_player(players[x]),
-                                       key='fun_who')
-            subset = [a for a in actions if a['skill'] == skill]
-            if tipo != 'Tutti':
-                subset = [a for a in subset if a['outcome'] == tipo]
-            if vote != 'Tutti':
-                subset = [a for a in subset if vote_of(a) == vote]
-            if who:
-                subset = [a for a in subset if a.get('player_id') == who]
-            columns = st.columns([1, 1.15])
-            with columns[0]:
-                if skill in ('Palleggio', 'Attacco', 'Muro'):
-                    rows = {}
-                    for zone in ZONE_ORDER:
-                        if skill == 'Palleggio':
-                            chunk = [a for a in subset if str(a.get('target_zone')) == zone]
-                        else:
-                            chunk = [a for a in subset if str(a.get('attack_zone')) == zone]
-                        rows[zone] = (len(chunk), statistics(chunk)[SKILL_METRIC[skill]])
-                    st.image(zone_map_image(rows, label=('Zone di alzata' if skill == 'Palleggio' else 'Zone di attacco/muro')),
-                             use_container_width=True)
-                    st.markdown('<div class="legend">' + ''.join(
-                        f'<span class="vchip small" style="background:{VOTE_BG[v]};'
-                        f'{"color:#3a1a06" if v in ("-", "--") else "color:#fff"}">{v}</span>' for v in VOTES) +
-                        '<span>rosso più intenso = più azioni nella zona</span></div>', unsafe_allow_html=True)
-                else:
-                    st.markdown('<div class="hint">Per questo fondamentale non ci sono zone da mappare: '
-                                'la posizione viene registrata solo per alzate (zona di destinazione) e attacchi/muri (posto di partenza).</div>',
-                                unsafe_allow_html=True)
-                    st.markdown(vote_chips(subset), unsafe_allow_html=True)
-            with columns[1]:
-                total = len(subset) or 1
-                rows = []
-                for outcome in OUTCOMES[skill]:
-                    chunk = [a for a in subset if a['outcome'] == outcome]
-                    if not chunk and len(OUTCOMES[skill]) > 6:
-                        continue
-                    counts = vote_counts(chunk)
-                    segments = ''.join(f'<span style="flex:{counts.get(v, 0)};background:{VOTE_BG[v]}"></span>'
-                                       for v in VOTES if counts.get(v, 0))
-                    rows.append([outcome_label(outcome), len(chunk), f'{100 * len(chunk) / total:.0f}%',
-                                 f'<div class="revbar">{segments}</div>',
-                                 ' · '.join(f'{v} {counts.get(v, 0)}' for v in VOTES)])
-                st.markdown(table_html(['Tipo', 'Azioni', '%', 'Distribuzione voti', 'Dettaglio'], rows),
-                            unsafe_allow_html=True)
-                st.markdown(vote_chips(subset), unsafe_allow_html=True)
-                st.caption('Valutazioni del fondamentale scelto. Il filtro “Tipo” restringe a un esito, “Voto” a un livello della griglia.')
-
-        with tabs[3]:
-            scoped_matches = {mmid: matches[mmid] for mmid in chosen}
-            scoped_data = dict(data)
-            scoped_data['actions'] = actions
-            scoped_data['matches'] = [x for x in data['matches'] if x['id'] in scoped_matches]
-            legacy_analysis(scoped_data, players, scoped_matches,
-                            [x for x in sorted_matches if x['id'] in scoped_matches])
-
-    # ------------------------------------------------------------ avvio
-    with st.sidebar:
-        st.markdown(f'<div class="vpanel-title">Squadra</div>'
-                    f'<div style="font-size:1.05rem;font-weight:800;margin-bottom:8px">{_esc(data["team"])}</div>',
-                    unsafe_allow_html=True)
-        page = st.radio('Sezioni', ['Rilevazione', 'Statistiche', 'Rosa', 'Partite',
-                                    'Assistente statistiche', 'Backup e impostazioni'],
-                        label_visibility='collapsed')
-        if page == 'Statistiche' and matches:
-            st.markdown('<div class="vpanel-title" style="margin-top:14px">Partita da analizzare</div>',
-                        unsafe_allow_html=True)
-            sb_ids = [x['id'] for x in sorted_matches]
-            current = st.session_state.get('stats_pick', 'TUTTE')
-            if isinstance(current, tuple):
-                current = 'TUTTE'
-            if current != 'TUTTE' and current not in sb_ids:
-                current = 'TUTTE'
-            options = ['TUTTE'] + sb_ids
-            sel = st.selectbox('Partita da analizzare', options, index=options.index(current),
-                               format_func=lambda x: 'Tutte le partite' if x == 'TUTTE' else label_match(matches[x]),
-                               key='sb_pick_' + str(current), label_visibility='collapsed')
-            if sel != current:
-                st.session_state['stats_pick'] = sel
-                st.rerun()
-        st.toggle('Dettagli azione (traiettoria, pallino, rete)', value=False, key='capture_details',
-                  help='Attivo: dopo il click sulla griglia si può segnare traiettoria, pallino o punto sulla rete.')
-        st.caption('Dati salvati in locale, nessuna chiave API richiesta.')
-
-    if page == 'Rilevazione':
-        live_page()
-    elif page == 'Statistiche':
-        stats_page()
-    elif page == 'Rosa':
+    if page == 'Rosa':
         st.header('Rosa')
         with st.expander('Aggiungi giocatrice', expanded=not data['players']):
             with st.form('add_player', clear_on_submit=True):
@@ -2425,15 +1584,11 @@ def main():
                 elif any(p['active'] and p['number'] == number for p in data['players']):
                     st.warning('Questo numero di maglia è già assegnato a una giocatrice attiva.')
                 else:
-                    data['players'].append({'id': uid(), 'name': name.strip(), 'number': int(number),
-                                            'role': role, 'active': True})
+                    data['players'].append({'id': uid(), 'name': name.strip(), 'number': int(number), 'role': role, 'active': True})
                     commit('Giocatrice aggiunta.')
         if data['players']:
-            st.dataframe(pd.DataFrame([{'Nome': p['name'], 'Maglia': p['number'], 'Ruolo': p['role'],
-                                        'Stato': 'Attiva' if p['active'] else 'Archiviata'}
-                                       for p in data['players']]), hide_index=True, use_container_width=True)
-            pid = st.selectbox('Modifica una giocatrice', list(players),
-                               format_func=lambda x: label_player(players[x]))
+            st.dataframe(pd.DataFrame([{'Nome': p['name'], 'Maglia': p['number'], 'Ruolo': p['role'], 'Stato': 'Attiva' if p['active'] else 'Archiviata'} for p in data['players']]), hide_index=True, use_container_width=True)
+            pid = st.selectbox('Modifica una giocatrice', list(players), format_func=lambda x: label_player(players[x]))
             p = players[pid]
             with st.form('edit_player_' + pid):
                 name = st.text_input('Nome', p['name'])
@@ -2452,10 +1607,8 @@ def main():
                         st.stop()
                     p.update(name=name.strip(), number=int(number), role=role, active=active)
                     commit('Scheda aggiornata; lo storico delle azioni è conservato.')
-            st.caption('Archiviare una giocatrice togliendo la spunta “attiva”: resta nei confronti e nello storico.')
-            used = any(a['player_id'] == pid for a in data['actions']) or \
-                any(pid in c.values() for m in data['matches'] for c in m.get('courts', {}).values()) or \
-                any(pid in links.values() for m in data['matches'] for links in m.get('libero_replacements', {}).values())
+            st.caption('Archivia una giocatrice togliendo la spunta “attiva”: resta nei confronti e nello storico.')
+            used = any(a['player_id'] == pid for a in data['actions']) or any(pid in c.values() for m in data['matches'] for c in m.get('courts', {}).values()) or any(pid in links.values() for m in data['matches'] for links in m.get('libero_replacements', {}).values())
             with st.expander('Eliminazione definitiva'):
                 if used:
                     st.info('Questa giocatrice ha azioni registrate: per conservarne lo storico puoi archiviarla, non eliminarla.')
@@ -2466,7 +1619,7 @@ def main():
                         commit('Giocatrice eliminata.')
 
     elif page == 'Partite':
-        st.header('Partite')
+        st.header('Partite e punteggi')
         with st.expander('Nuova partita', expanded=not matches):
             with st.form('new_match', clear_on_submit=True):
                 opponent = st.text_input('Avversaria')
@@ -2477,27 +1630,25 @@ def main():
                 if not opponent.strip():
                     st.warning('Inserisci il nome dell’avversaria.')
                 else:
-                    data['matches'].append({'id': uid(), 'opponent': opponent.strip(), 'date': match_date.isoformat(),
-                                            'competition': competition.strip(), 'notes': '',
-                                            'sets': [{'us': 0, 'them': 0, 'played': False} for _ in range(5)]})
-                    commit('Partita creata. Puoi iniziare la rilevazione.')
+                    data['matches'].append({'id': uid(), 'opponent': opponent.strip(), 'date': match_date.isoformat(), 'competition': competition.strip(), 'notes': '', 'sets': [{'us': 0, 'them': 0, 'played': False} for _ in range(5)]})
+                    commit('Partita creata. Puoi iniziare la rilevazione live.')
         if not matches:
             st.info('Crea la prima partita.')
             return
-        mid = st.selectbox('Seleziona partita', [m['id'] for m in sorted_matches],
-                           format_func=lambda x: label_match(matches[x]))
+        mid = st.selectbox('Seleziona partita', [m['id'] for m in sorted_matches], format_func=lambda x: label_match(matches[x]))
         m = matches[mid]
         with st.form('edit_match_' + mid):
             opponent = st.text_input('Avversaria', m['opponent'])
             match_date = st.date_input('Data partita', date.fromisoformat(m['date']))
             competition = st.text_input('Competizione / giornata', m['competition'])
             notes = st.text_area('Note della partita', m['notes'])
+            st.caption('Spunta “Concluso” solo quando il punteggio è definitivo. La rilevazione live aggiorna punti nostri ed errori punto; qui puoi completare o correggere il tabellone.')
             sets = []
-            columns = st.columns(3)
             for i, s in enumerate(m['sets'], 1):
-                us = columns[0].number_input(f'Set {i} · Noi', 0, 100, s['us'], key=f'us_{mid}_{i}')
-                them = columns[1].number_input(f'Set {i} · Avversaria', 0, 100, s['them'], key=f'them_{mid}_{i}')
-                played = columns[2].checkbox(f'Set {i} concluso', s['played'], key=f'played_{mid}_{i}')
+                c1, c2, c3 = st.columns(3)
+                us = c1.number_input(f'Set {i} · Noi', 0, 100, s['us'], key=f'us_{mid}_{i}')
+                them = c2.number_input(f'Set {i} · Avversaria', 0, 100, s['them'], key=f'them_{mid}_{i}')
+                played = c3.checkbox(f'Set {i} concluso', s['played'], key=f'played_{mid}_{i}')
                 sets.append({'us': int(us), 'them': int(them), 'played': played})
             save = st.form_submit_button('Salva partita e punteggi')
         if save:
@@ -2509,10 +1660,11 @@ def main():
             if not opponent.strip():
                 st.warning('Il nome dell’avversaria non può essere vuoto.')
             elif invalid:
-                st.warning('Un set concluso deve avere almeno 25 punti (15 nel quinto) e due punti di vantaggio.')
+                st.warning('Un set concluso deve avere almeno 25 punti (15 nel quinto) e almeno due punti di vantaggio. Lascia non conclusi i set ancora in corso.')
+            elif any(sets[i]['played'] and not sets[i-1]['played'] for i in range(1, 5)):
+                st.warning('Concludi i set in ordine: non puoi saltare un set precedente.')
             else:
-                m.update(opponent=opponent.strip(), date=match_date.isoformat(),
-                         competition=competition.strip(), notes=notes, sets=sets)
+                m.update(opponent=opponent.strip(), date=match_date.isoformat(), competition=competition.strip(), notes=notes, sets=sets)
                 commit('Partita aggiornata.')
         st.metric('Risultato dei set conclusi', match_result(m))
         with st.expander('Elimina partita e tutte le sue azioni'):
@@ -2522,25 +1674,692 @@ def main():
                 data['actions'] = [a for a in data['actions'] if a['match_id'] != mid]
                 commit('Partita e azioni associate eliminate.')
 
+    elif page == 'Rilevazione live':
+        st.header('Rilevazione live')
+        if not matches:
+            st.info('Crea prima una partita nella sezione Partite.')
+            return
+        mid = st.selectbox('Partita', [m['id'] for m in sorted_matches], format_func=lambda x: label_match(matches[x]), key='live_match')
+        set_no = st.radio('Set dell’azione', range(1, 6), horizontal=True, key='live_set_' + mid)
+        m = matches[mid]
+        capture_details = st.toggle('Direzioni attacco, pallini ricezione e punto del palleggio', value=True, key='live_capture_details_restored')
+        st.caption('Dettagli attivi: dopo l’esito compare campo, foto o rete. L’ultimo click salva subito; puoi anche saltare il dettaglio. Disattiva solo per rilevare gli esiti senza coordinate.')
+        with st.expander('Opzioni rilevazione rapida', expanded=False):
+            show_point_popup = st.toggle('Apri riepilogo bande dopo ogni punto', value=False, key='live_show_point_popup')
+        court = court_for(m, set_no)
+        active = [p for p in data['players'] if p['active']]
+        links = libero_links(m, set_no)
+        # Migrazione: un libero già presente in prima linea viene tolto senza
+        # inventare la titolare, se la versione precedente non aveva il legame.
+        invalid_libero = False
+        for z in ('2', '3', '4'):
+            if court[z] and players[court[z]]['role'] == 'Libero':
+                remove_player(m, set_no, z)
+                invalid_libero = True
+        if invalid_libero:
+            commit('Libero rimosso dalla prima linea. Controlla e completa la formazione.')
+        serving = service_for(m, set_no)
+        service_label = 'Noi in battuta' if serving else 'Noi in ricezione'
+        st.caption('Servizio attuale: ' + service_label)
+        service_choice = st.radio('Chi serve prima della prossima azione?', ['Noi in ricezione', 'Noi in battuta'], index=1 if serving else 0, horizontal=True, key='service_choice_' + mid + str(set_no) + str(serving))
+        if (service_choice == 'Noi in battuta') != serving:
+            m['service'][str(set_no)] = service_choice == 'Noi in battuta'
+            commit('Stato del servizio aggiornato, senza ruotare.')
+        st.caption('Se siamo già in battuta, il punto vinto NON ruota. Se siamo in ricezione, il punto vinto ruota in senso ORARIO e ci porta in battuta. Puoi correggere i giri dai comandi sotto il campo.')
+        st.markdown("""<style>
+        .st-key-court {background:repeating-linear-gradient(90deg,rgba(166,120,65,.05) 0,rgba(166,120,65,.05) 2px,transparent 2px,transparent 38px),#e4ca9d;border:5px solid #fff;outline:10px solid #c72586;border-radius:4px;padding:8px 8px 6px;}
+        .st-key-court [data-testid="stButton"] {display:flex;justify-content:center;}
+        .st-key-court [data-testid="stButton"] button {border-radius:50%;width:40px;height:40px;min-height:40px;background:#f5502f;color:white;border:4px solid white;box-shadow:0 2px 5px #0c6e65;}
+        .st-key-court [class*="st-key-libero_"] button {background:#79dbff !important;color:#102c46 !important;}
+        .st-key-bench_circle button {border-radius:50%;width:38px;height:38px;background:#f5502f;color:white;border:3px solid white;}
+        .st-key-bench_circle [class*="st-key-libero_"] button {background:#79dbff !important;color:#102c46 !important;}
+        .st-key-court [data-testid="stButton"] button p {font-size:16px;font-weight:800;}
+        .st-key-court [data-testid="stButton"] button:hover {background:#dd3d23;color:white;border-color:#ffe068;}
+        .st-key-court [data-testid="stCaptionContainer"] {text-align:center;color:#073e39;}
+        @media(max-width:600px){.st-key-court [data-testid="stButton"] button{width:44px;height:44px;min-height:44px;}}
+        </style>""", unsafe_allow_html=True)
+
+        if not compact:
+            st.markdown('''<style>
+            .st-key-court [data-testid="stButton"] button{width:76px;height:76px;min-height:76px;}
+            .st-key-bench_circle button{width:68px;height:68px;}
+            .st-key-court [data-testid="stButton"] button p{font-size:25px;}
+            </style>''', unsafe_allow_html=True)
+
+        with st.expander('Chiudi / riapri set e partita', expanded=False):
+            close_left, close_right = st.columns(2)
+            if close_left.button('Chiudi set ' + str(set_no), key='close_set_' + mid + str(set_no), disabled=m['sets'][set_no-1]['played']):
+                try:
+                    close_live_set(m, int(set_no))
+                except ValueError as error:
+                    st.warning(str(error))
+                else:
+                    commit('Set chiuso. Seleziona il prossimo set.')
+            if close_right.button('Chiudi partita', key='close_match_' + mid, disabled=bool(m.get('finished'))):
+                try:
+                    close_live_match(m)
+                except ValueError as error:
+                    st.warning(str(error))
+                else:
+                    commit('Partita chiusa; statistiche conservate.')
+            st.caption('Set ' + str(set_no) + ': ' + ('chiuso' if m['sets'][set_no-1]['played'] else 'aperto') + ' · Partita: ' + ('chiusa' if m.get('finished') else 'aperta'))
+            if st.button('Riapri set e partita per correggere', key='reopen_set_' + mid + str(set_no)):
+                m['sets'][set_no-1]['played'] = False
+                m['finished'] = False
+                commit('Set e partita riaperti; punti e formazione invariati.')
+
+        def record_action(pid, skill, outcome, body_zone=None, body_point=None, set_point=None, reception_point=None, attack_path=None):
+            if m.get('finished') or m['sets'][set_no-1]['played']:
+                st.warning('Set o partita chiusi. Riapri prima di registrare altre azioni.')
+                return
+            side = point_side(skill, outcome)
+            if side:
+                if side == 'us' and any(v is None for v in court.values()):
+                    st.warning('Completa le sei posizioni prima di registrare un punto vinto.')
+                    return
+                if m['sets'][set_no-1][side] >= 100:
+                    st.warning('Il punteggio ha raggiunto il limite consentito.')
+                    return
+            action = {'id': uid(), 'match_id': mid, 'set': int(set_no), 'player_id': pid,
+                      'skill': skill, 'outcome': outcome,
+                      'created': datetime.now().isoformat(timespec='seconds'),
+                      'body_zone': body_zone, 'body_point': body_point, 'set_point': set_point, 'reception_point':reception_point,'attack_path':attack_path}
+            state = st.session_state.get('court_dialog', {})
+            if skill == 'Palleggio':
+                action['target_player_id'] = state.get('target_player_id')
+                action['target_zone'] = state.get('target_zone')
+            enrich_action_context(data['actions'], action, court)
+            apply_live_event(m, action)
+            data['actions'].append(action)
+            st.session_state.pop('court_dialog', None)
+            message = f'{skill}: {outcome} registrato.' + (' Zona corpo: ' + body_zone + '.' if body_zone else '')
+            if action['rotated']:
+                message += ' Punto nostro: rotazione oraria e passaggio in battuta.'
+            elif side == 'us':
+                message += ' Punto nostro: restiamo in battuta, senza rotazione.'
+            elif side == 'them':
+                message += ' Punto avversario: siamo in ricezione, senza rotazione.'
+            popup = {'match_id': mid, 'set': int(set_no), 'action_id': action['id'],
+                     'side': side, 'score_us': m['sets'][set_no-1]['us'],
+                     'score_them': m['sets'][set_no-1]['them']} if side else None
+            commit('', point_popup=popup if show_point_popup else None)
+
+        @st.dialog('Registra il fondamentale')
+        def action_window(pid):
+            st.subheader(label_player(players[pid]))
+            state = st.session_state.get('court_dialog', {})
+            selected_skill = state.get('skill')
+            if selected_skill is None:
+                st.write('1. Scegli il fondamentale')
+                columns = st.columns(2)
+                for i, fundamental in enumerate(k for k in OUTCOMES if k != 'Altro'):
+                    if columns[i % 2].button(fundamental, key='dialog_skill_' + fundamental, use_container_width=True):
+                        st.session_state['court_dialog'] = {'player': pid, 'skill': fundamental, 'match': mid, 'set': set_no}
+                        st.rerun(scope='fragment')
+            elif state.get('outcome') is None:
+                st.write('2. Scegli l’esito · ' + selected_skill)
+                st.caption('# perfetto / punto · + positivo · - negativo · / impreciso o murato · = errore')
+                columns = st.columns(2)
+                for i, outcome in enumerate(OUTCOMES[selected_skill]):
+                    if columns[i % 2].button(outcome_label(outcome), key='dialog_result_' + selected_skill + outcome, use_container_width=True, type='primary'):
+                        state.update(outcome=outcome, body_zone=None, body_point=None, body_nonce=uid(), body_event=None, set_point=None, net_event=None, reception_point=None, reception_event=None, attack_path={}, attack_event=None, attack_revision=0, attack_auto_checked=False, attack_setting_id=None)
+                        st.session_state['court_dialog'] = state
+                        if not capture_details or selected_skill not in ('Attacco', 'Ricezione', 'Palleggio'):
+                            record_action(pid, selected_skill, outcome)
+                            return
+                        st.rerun(scope='fragment')
+                if st.button('← Torna ai fondamentali'):
+                    state.update(skill=None, outcome=None)
+                    st.rerun(scope='fragment')
+            elif selected_skill == 'Attacco':
+                trajectory=state.setdefault('attack_path',{})
+                if not state.get('attack_auto_checked'):
+                    automatic = attack_start_from_setting(data['actions'], mid, set_no, next((z for z, athlete in court.items() if athlete == pid), None))
+                    if automatic and not trajectory.get('start'):
+                        trajectory['start'] = automatic['start']
+                        state['attack_setting_id'] = automatic['setting_id']
+                    state['attack_auto_checked'] = True
+                st.write('3. Scegli partenza e arrivo della palla')
+                if state.get('attack_setting_id'):
+                    st.caption('Partenza ripresa dall’ultima alzata: clicca sull’arrivo per salvare subito. Per correggere la partenza scegli Partenza prima dell’arrivo.')
+                    st.caption('Partenza sulla rete per la prima linea; arretrata nella nostra seconda linea per gli attacchi da posto 1, 6 o 5. La posizione lungo la rete mantiene la direzione dell’alzata; è una convenzione grafica, non una misura reale.')
+                else:
+                    st.caption('Nessuna alzata immediatamente precedente con punto: scegli partenza e arrivo: il secondo punto salva subito. Puoi cliccare anche fuori campo.')
+                st.caption(ATTACK_LEGEND + '. La freccia indica l’arrivo.')
+                positions=['Partenza','Arrivo']
+                default=0 if not trajectory.get('start') else 1
+                target=st.radio('Punto da impostare',positions,index=default,horizontal=True,key='attack_target_' + state['body_nonce'] + str(state.get('attack_revision',0)))
+                try:
+                    from streamlit_image_coordinates import streamlit_image_coordinates
+                except ImportError:
+                    st.image(attack_image(trajectory,state['outcome']),width=320 if compact else None)
+                    st.warning('Aggiorna requirements.txt per attivare il click sul campo.')
+                else:
+                    clicked=streamlit_image_coordinates(attack_image(trajectory,state['outcome']),width=click_width,key='attack_click_' + state['body_nonce'],cursor='crosshair')
+                    if clicked:
+                        event=clicked.get('unix_time',str(clicked))
+                        if state.get('attack_event')!=event:
+                            state['attack_event']=event
+                            point=reception_point_from_click(clicked)
+                            if point:
+                                trajectory['start' if target=='Partenza' else 'end']=point
+                                if trajectory.get('start') and trajectory.get('end'):
+                                    record_action(pid, selected_skill, state['outcome'], attack_path=copy.deepcopy(trajectory))
+                                    return
+                                if target=='Partenza':
+                                    state['attack_revision']=state.get('attack_revision',0)+1
+                                st.rerun(scope='fragment')
+                if trajectory.get('start'):
+                    st.caption('Partenza selezionata: clicca l’arrivo per registrare.')
+                elif trajectory.get('end'):
+                    st.caption('Arrivo selezionato: clicca la partenza per registrare.')
+                if st.button('Salta traiettoria e registra', key='save_attack_without_path', use_container_width=True):
+                    record_action(pid, selected_skill, state['outcome'])
+                if st.button('Azzera i due punti',key='reset_attack_path'):
+                    state.update(attack_path={},attack_revision=state.get('attack_revision',0)+1,attack_setting_id=None,attack_auto_checked=True)
+                    st.rerun(scope='fragment')
+                if st.button('← Cambia esito',key='back_attack_result'):
+                    state.update(outcome=None,attack_path={})
+                    st.rerun(scope='fragment')
+            elif selected_skill == 'Ricezione':
+                st.write('3. Clicca dove è arrivata la palla: salvataggio automatico')
+                regions=[None]+BODY_ZONES
+                region=st.selectbox('Zona del corpo (facoltativa)',regions,index=regions.index(state.get('body_zone')),
+                    format_func=lambda z:z or 'Non indicata',key='reception_region_' + state['body_nonce'])
+                state['body_zone']=region
+                st.caption('Puoi cliccare su tutta la foto, anche fuori dal corpo. Il pallino è blu per positiva o perfetta, bianco per negativa e rosso per errore (0).')
+                try:
+                    from streamlit_image_coordinates import streamlit_image_coordinates
+                except ImportError:
+                    st.image(reception_photo(state.get('reception_point'),state['outcome']),width=260 if compact else None)
+                    st.warning('Aggiorna requirements.txt per attivare il click sulla foto.')
+                else:
+                    click=streamlit_image_coordinates(reception_photo(state.get('reception_point'),state['outcome']),width=260 if compact else 'stretch',
+                        key='reception_photo_' + mid + str(set_no) + pid + state['body_nonce'],cursor='crosshair')
+                    if click:
+                        event=click.get('unix_time',str(click))
+                        if state.get('reception_event')!=event:
+                            state['reception_event']=event
+                            position=reception_point_from_click(click)
+                            if position:
+                                state['reception_point']=position
+                                record_action(pid, selected_skill, state['outcome'], body_zone=state.get('body_zone'), reception_point=position)
+                                return
+                if st.button('Salta pallino e registra', key='save_reception_without_point', use_container_width=True):
+                    record_action(pid, selected_skill, state['outcome'], body_zone=state.get('body_zone'))
+                if st.button('← Cambia esito',key='back_reception_result'):
+                    state.update(outcome=None,reception_point=None)
+                    st.rerun(scope='fragment')
+            elif selected_skill == 'Palleggio':
+                st.write('3. Segna sulla rete dove è finita l’alzata')
+                target_pid = st.selectbox('Giocatrice destinataria dell’alzata', [None] + list(players),
+                    format_func=lambda x: 'Non indicata · collegata al prossimo attacco' if x is None else label_player(players[x]), key='setting_target_' + state['body_nonce'])
+                default_zone = next((z for z, athlete in court.items() if athlete == target_pid), None) if target_pid else None
+                zones = [None, '1','2','3','4','5','6']
+                target_zone = st.selectbox('Zona di destinazione dell’alzata', zones, index=zones.index(default_zone),
+                    format_func=lambda x: 'Non indicata' if x is None else 'Posto ' + x, key='setting_zone_' + state['body_nonce'] + str(target_pid))
+                state.update(target_player_id=target_pid, target_zone=target_zone)
+
+                st.caption('Palleggio · ' + outcome_label(state['outcome']) + '. Clicca sulla rete tra le due bande bianche: il click valido registra subito l’alzata.')
+                try:
+                    from streamlit_image_coordinates import streamlit_image_coordinates
+                except ImportError:
+                    st.image(net_image(state.get('set_point'),outcome=state['outcome']),width=320 if compact else None)
+                    st.warning('Aggiorna requirements.txt per attivare il click sulla rete.')
+                else:
+                    clicked = streamlit_image_coordinates(net_image(state.get('set_point'),outcome=state['outcome']), width=click_width,
+                        key='setting_net_' + mid + str(set_no) + pid + state['body_nonce'],cursor='crosshair')
+                    if clicked:
+                        event = clicked.get('unix_time', str(clicked))
+                        if state.get('net_event') != event:
+                            state['net_event'] = event
+                            position = net_point_from_click(clicked)
+                            if position:
+                                state['set_point'] = position
+                                state['net_warning'] = None
+                                record_action(pid, selected_skill, state['outcome'], set_point=position)
+                                return
+                            else:
+                                state['net_warning'] = 'Clicca sulla rete, non sui pali o sul pavimento.'
+                            st.rerun(scope='fragment')
+                if state.get('net_warning'):
+                    st.warning(state['net_warning'])
+                if st.button('Salta punto e registra', key='save_setting_without_point', use_container_width=True):
+                    record_action(pid, selected_skill, state['outcome'])
+                if st.button('← Cambia esito',key='back_setting_result'):
+                    state.update(outcome=None,set_point=None)
+                    st.rerun(scope='fragment')
+            else:
+                record_action(pid, selected_skill, state['outcome'])
+                return
+            st.caption('I punti nostri ruotano solo se eravamo in ricezione. Gli errori punto assegnano un punto avversario e ci portano in ricezione. Le difese negative non assegnano automaticamente un punto.')
+
+        with st.expander('🎙️ Inserimento vocale · una frase per azione'):
+            st.caption('Esempi: “Numero sette ricezione perfetta”, “Dodici attacco punto”, “Tre battuta ace”, “Punto avversario”. Registra, ferma il microfono, trascrivi e conferma. Puoi correggere il testo prima di salvare.')
+            st.caption('Nessun ascolto continuo. Il comando registra fondamentale ed esito senza punti sulle foto: usa il campo per aggiungerli o correggerli. Se usi il cloud, l’audio viene inviato al server della tua app, non a servizi vocali esterni.')
+            try:
+                from vosk import Model, SetLogLevel
+                voice_available = True
+            except ImportError:
+                voice_available = False
+                st.info('Per attivare la voce aggiorna le dipendenze con requirements.txt incluso nel pacchetto, poi riavvia l’app. Puoi già inserire il comando nel campo testo.')
+            if voice_available and not voice_model_ready():
+                st.info('Prima attivazione: scarica il modello italiano gratuito (circa 48 MB). Dopo il download la trascrizione locale funziona offline.')
+                if st.button('Scarica e attiva la voce italiana', key='install_voice_model'):
+                    try:
+                        with st.spinner('Scarico il modello italiano…'):
+                            download_voice_model()
+                    except Exception:
+                        st.warning('Non riesco a scaricare il modello. Controlla la connessione o segui le istruzioni nel file LEGGIMI.')
+                    else:
+                        st.rerun()
+            recording = st.audio_input('Registra il fondamentale', sample_rate=16000, key='voice_audio_' + mid + str(set_no))
+            voice_text_key = 'voice_text_' + mid + str(set_no)
+            if st.button('Trascrivi registrazione', key='transcribe_' + mid + str(set_no), disabled=recording is None or not voice_available or not voice_model_ready()):
+                try:
+                    @st.cache_resource(show_spinner=False)
+                    def cached_voice_model():
+                        SetLogLevel(-1)
+                        return Model(str(APP_DIR / 'modello_voce'))
+                    with st.spinner('Ascolto la frase…'):
+                        text = transcribe_voice_audio(recording.getvalue(), cached_voice_model())
+                    if text:
+                        st.session_state[voice_text_key] = text
+                    else:
+                        st.warning('Non ho riconosciuto parole. Riprova vicino al microfono, con una frase breve.')
+                except ValueError as error:
+                    st.warning(str(error))
+                except Exception:
+                    st.warning('Non riesco a trascrivere l’audio. Controlla il modello italiano o inserisci il testo manualmente.')
+            voice_text = st.text_input('Comando riconosciuto · modificabile', key=voice_text_key)
+            command = None
+            if voice_text.strip():
+                try:
+                    command = parse_voice_action(voice_text, players)
+                except ValueError as error:
+                    st.warning(str(error))
+                else:
+                    who = label_player(players[command['player_id']]) if command['player_id'] else 'Squadra'
+                    st.success(who + ' · ' + command['skill'] + ' · ' + command['outcome'] + ' · Set ' + str(set_no))
+            command_token = hashlib.sha256((mid + str(set_no) + voice_text + str(recording.getvalue() if recording else b'')).encode()).hexdigest()
+            already_saved = st.session_state.get('voice_saved_token') == command_token
+            if st.button('Conferma e registra comando', key='save_voice_' + mid + str(set_no), type='primary', disabled=command is None or already_saved):
+                # commit interrompe il flusso dopo il salvataggio. Memorizza il token
+                # prima, così il comando non è duplicato al riavvio della pagina.
+                if command['player_id'] is not None and command['player_id'] not in court.values():
+                    st.warning('Questa giocatrice non è nel campo del set selezionato. Inseriscila prima di registrare l’azione.')
+                elif point_side(command['skill'], command['outcome']) == 'us' and any(value is None for value in court.values()):
+                    st.warning('Completa le sei posizioni prima di registrare il punto.')
+                elif point_side(command['skill'], command['outcome']) and m['sets'][set_no-1][point_side(command['skill'], command['outcome'])] >= 100:
+                    st.warning('Il punteggio ha raggiunto il limite consentito.')
+                else:
+                    st.session_state['voice_saved_token'] = command_token
+                    record_action(command['player_id'], command['skill'], command['outcome'])
+            if already_saved:
+                st.caption('Comando già registrato. Per un’altra azione registra una nuova frase o premi Nuovo comando.')
+            def reset_voice_command():
+                st.session_state[voice_text_key] = ''
+                st.session_state.pop('voice_saved_token', None)
+            st.button('Nuovo comando', key='new_voice_' + mid + str(set_no), on_click=reset_voice_command)
+
+        live_stats = live_player_statistics(data, mid)
+        st.caption('Sotto ogni nome: Ric. = efficienza ricezione, Att. = efficienza attacco, Punti = ace + attacchi punto + muri punto. Valori dell’intera partita, tutti i set; — senza tentativi.')
+        field, bench = st.columns([3, 2])
+        with field:
+            current_score = m['sets'][set_no-1]
+            st.subheader(f"Set {set_no} · Noi {current_score['us']} – {current_score['them']} Avversaria")
+            clicked_pid = None
+            with st.container(key='court'):
+                st.markdown('<div style="border-bottom:6px double #fff;text-align:center;font-weight:bold;color:#073e39;padding-bottom:4px;margin-bottom:6px">RETE · AVVERSARIA</div>', unsafe_allow_html=True)
+                for row in [('4', '3', '2'), ('5', '6', '1')]:
+                    columns = st.columns(3)
+                    for column, position in zip(columns, row):
+                        with column:
+                            pid = court[position]
+                            circle_text = str(players[pid]['number']) if pid else '+'
+                            with st.container(key=('libero_' if pid and players[pid]['role'] == 'Libero' else 'normal_') + mid + str(set_no) + position):
+                                if st.button(circle_text, key=f'circle_{mid}_{set_no}_{position}', help=f"Zona {position}: " + (players[pid]['name'] if pid else 'Posizione vuota'), disabled=pid is None):
+                                    clicked_pid = pid
+                            st.caption('Zona ' + position + (' · ' + players[pid]['name'] if pid else ' · libera'))
+                            if pid:
+                                st.caption(live_player_stats_caption(live_stats[pid]))
+                    if row[0] == '4':
+                        st.markdown('<div style="border-top:2px solid white;margin:8px 0"></div>', unsafe_allow_html=True)
+            st.caption('Vista dalla nostra metà campo. Rotazione oraria: 2 → 1 → 6 → 5 → 4 → 3 → 2.')
+            if st.button('Punto nostro non attribuito', key='unassigned_win_' + mid, use_container_width=True):
+                record_action(None, 'Altro', 'Punto squadra')
+            if st.button('Punto avversario non attribuito', key='unassigned_loss_' + mid, use_container_width=True):
+                record_action(None, 'Altro', 'Errore squadra')
+            st.caption('Non duplicare punti già registrati tramite un fondamentale. Il punto avversario non attribuito è contato come errore squadra generico.')
+            with st.expander('Correggi i giri del set · orario / antiorario'):
+                st.caption('Sposta tutta la formazione del set selezionato senza cambiare punti, servizio o statistiche. Uno scatto sposta ogni giocatrice di una zona. Il libero rientra con la titolare se arriva in prima linea.')
+                rotation_steps = st.selectbox('Scatti da correggere', [1, 2, 3, 4, 5], key='rotation_steps_' + mid + str(set_no))
+                left, right = st.columns(2)
+                if left.button('↶ Ruota antiorario', key='manual_ccw_' + mid):
+                    correct_court_rotation(m, set_no, 1, rotation_steps)
+                    commit('Giri corretti in senso antiorario; punteggio e servizio invariati.')
+                if right.button('↷ Ruota orario', key='manual_cw_' + mid):
+                    correct_court_rotation(m, set_no, -1, rotation_steps)
+                    commit('Giri corretti in senso orario; punteggio e servizio invariati.')
+                if st.button('Annulla ultima correzione dei giri', key='undo_rotation_' + mid + str(set_no),
+                             disabled=not m.get('rotation_corrections', {}).get(str(set_no))):
+                    try:
+                        undo_court_correction(m, set_no)
+                    except ValueError as error:
+                        st.warning(str(error))
+                    else:
+                        commit('Ultima correzione dei giri annullata; punteggio e servizio invariati.')
+                with st.expander('Correzione del punteggio'):
+                    with st.form('live_score_' + mid + str(set_no)):
+                        us = st.number_input('Punti noi', 0, 100, current_score['us'])
+                        them = st.number_input('Punti avversaria', 0, 100, current_score['them'])
+                        if st.form_submit_button('Correggi tabellone senza ruotare'):
+                            current_score.update(us=int(us), them=int(them), played=False)
+                            commit('Tabellone aggiornato; formazione invariata.')
+
+        with bench:
+            st.subheader('Giocatrici da inserire')
+            position = st.selectbox('Posizione da occupare / sostituire', ['4', '3', '2', '5', '6', '1'], format_func=lambda x: 'Zona ' + x, key='insert_position_' + mid + str(set_no))
+            st.caption('Scegli la zona, poi premi “Inserisci” accanto alla giocatrice. Se la zona è occupata, la giocatrice precedente torna in panchina.')
+            with st.container(key='bench_circle'):
+                bench_players = [p for p in active if p['id'] not in court.values()]
+                columns = st.columns(3)
+                for i, p in enumerate(bench_players):
+                    with columns[i % 3]:
+                        with st.container(key=('libero_' if p['role'] == 'Libero' else 'normal_') + 'bench_' + p['id']):
+                            if st.button(str(p['number']), key=f"insert_{mid}_{set_no}_{p['id']}", help=label_player(p)):
+                                try:
+                                    place_player(m, set_no, p['id'], position, players)
+                                except ValueError as error:
+                                    st.warning(str(error))
+                                else:
+                                    commit('Giocatrice inserita in zona ' + position + '.')
+                        st.caption(p['name'] + (' · Libero' if p['role'] == 'Libero' else ''))
+                        st.caption(live_player_stats_caption(live_stats[p['id']]))
+                        if p['id'] in links.values():
+                            st.caption('Sostituita dal libero')
+            st.caption('Libero azzurro: solo zone 1, 5, 6. Inserisci prima la titolare da sostituire. Quando arriva in prima linea rientra automaticamente la titolare.')
+            if not active:
+                st.info('Aggiungi le giocatrici nella sezione Rosa.')
+            if court[position] and st.button('Libera la zona selezionata', key='clear_position_' + mid):
+                remove_player(m, set_no, position)
+                commit('Libero uscito con rientro titolare, oppure zona liberata.')
+            if set_no > 1 and st.button('Copia formazione dal set precedente', key='copy_court_' + mid):
+                previous = court_for(m, set_no - 1)
+                if any(court.values()):
+                    st.warning('Libera le zone del set attuale prima di copiarne la formazione.')
+                else:
+                    m['courts'][str(set_no)] = dict(previous)
+                    m.setdefault('libero_replacements', {})[str(set_no)] = dict(libero_links(m, set_no - 1))
+                    commit('Formazione del set precedente copiata.')
+        with st.expander('↔ Sostituzioni trascinando i cerchi', expanded=False):
+            st.caption('Trascina un cerchio dalla panchina alla zona desiderata. Puoi anche scambiare due giocatrici non libere in campo. I fondamentali si registrano cliccando sui cerchi del campo sopra.')
+            try:
+                from streamlit_sortables import sort_items
+            except ImportError:
+                st.warning('Per abilitare il trascinamento aggiorna le dipendenze con requirements.txt. Puoi intanto usare i cerchi laterali.')
+            else:
+                allowed = [p for p in data['players'] if p['active'] or p['id'] in court.values()]
+                tokens = {p['id']: str(p['number']) for p in allowed}
+                if len(set(tokens.values())) != len(tokens):
+                    tokens = {p['id']: str(p['number']) + ' · ' + p['id'][:4] for p in allowed}
+                reverse = {token: pid for pid, token in tokens.items()}
+                zones = ['4', '3', '2', '5', '6', '1']
+                groups = [{'header': 'Zona ' + z, 'items': [tokens[court[z]]] if court[z] else []} for z in zones]
+                groups.append({'header': 'Panchina', 'items': [tokens[p['id']] for p in allowed if p['id'] not in court.values()]})
+                styles = """.sortable-component {display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(150px,1.4fr);gap:8px;background:#c72586;padding:15px;border:3px solid white;}
+                .sortable-container {margin:0!important;padding:8px;border:2px solid white;min-height:85px;background:#e4ca9d;}
+                .sortable-container:nth-child(4){grid-row:2;grid-column:1;}
+                .sortable-container:nth-child(5){grid-row:2;grid-column:2;}
+                .sortable-container:nth-child(6){grid-row:2;grid-column:3;}
+                .sortable-container:nth-child(7){grid-column:4;grid-row:1 / span 2;background:#40b2a8;}
+                .sortable-container-body {min-height:50px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;}
+                .sortable-container-header {color:#073e39;font-size:14px;font-weight:bold;text-align:center;}
+                .sortable-item,.sortable-item:hover{box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:44px;height:44px;border-radius:50%;background:#f5502f;color:white;font-size:22px;font-weight:bold;border:3px solid white;cursor:grab;padding:4px;}
+                """
+                for lib in [p for p in allowed if p['role'] == 'Libero']:
+                    for idx, group in enumerate(groups, 1):
+                        for itemidx, token in enumerate(group['items'], 1):
+                            if token == tokens[lib['id']]:
+                                styles += f'.sortable-container:nth-child({idx}) .sortable-item:nth-child({itemidx})' + '{background:#79dbff!important;color:#102c46!important;}'
+                fingerprint = hashlib.sha256(json.dumps(groups, sort_keys=True).encode()).hexdigest()[:16]
+                dragged = sort_items(groups, multi_containers=True, custom_style=styles, key='drag_' + mid + str(set_no) + fingerprint + str(st.session_state.get('drag_revision', 0)))
+                if dragged != groups:
+                    try:
+                        if not isinstance(dragged, list) or len(dragged) != 7:
+                            raise ValueError('Spostamento non valido.')
+                        flat = [t for group in dragged for t in group['items']]
+                        if sorted(flat) != sorted(reverse):
+                            raise ValueError('Spostamento incompleto: riprova.')
+                        original_locations = {t: i for i, group in enumerate(groups) for t in group['items']}
+                        moved = [(reverse[t], i) for i, group in enumerate(dragged) for t in group['items'] if original_locations[t] != i]
+                        if len(moved) != 1:
+                            raise ValueError('Trascina una sola giocatrice alla volta.')
+                        pid, target = moved[0]
+                        if target == 6:
+                            source = next(z for z, value in court.items() if value == pid)
+                            remove_player(m, set_no, source)
+                        else:
+                            place_player(m, set_no, pid, zones[target], players)
+                    except (ValueError, KeyError, TypeError) as error:
+                        st.session_state['drag_revision'] = st.session_state.get('drag_revision', 0) + 1
+                        st.session_state['drag_warning'] = str(error)
+                        st.rerun()
+                    else:
+                        commit('Sostituzione tramite trascinamento salvata.')
+                if 'drag_warning' in st.session_state:
+                    st.warning(st.session_state.pop('drag_warning'))
+        if clicked_pid:
+            st.session_state['court_dialog'] = {'player': clicked_pid, 'skill': None, 'match': mid, 'set': set_no}
+            action_window(clicked_pid)
+        actions = [a for a in data['actions'] if a['match_id'] == mid]
+        set_actions = [a for a in actions if a['set'] == set_no]
+        stats = statistics(set_actions)
+        c1, c2, c3 = st.columns(3)
+        c1.metric('Azioni nel set', len(set_actions))
+        c2.metric('Punti rilevati nel set', stats['Punti rilevati'])
+        c3.metric('Errori / murati nel set', stats['Errori / attacchi murati'])
+        st.caption('Il tabellone si aggiorna per punti nostri ed errori punto. Rotazione solo sul punto nostro da ricezione. Gli altri esiti non aggiornano il tabellone.')
+        if actions:
+            last = actions[-1]
+            who = players[last['player_id']]['name'] if last['player_id'] else 'Squadra'
+            st.info(f"Ultima azione della partita · set {last['set']} · {who} · {last['skill']} · {last['outcome']}")
+            confirm = st.checkbox('Confermo di voler annullare l’ultima azione della partita', key='undo_' + last['id'])
+            if st.button('Annulla ultima azione', disabled=not confirm, key='undob_' + last['id']):
+                revert_live_event(m, last)
+                data['actions'] = [a for a in data['actions'] if a['id'] != last['id']]
+                commit('Ultima azione annullata.')
+        with st.expander('Registro azioni: modifica o elimina'):
+            st.caption('Correggere vecchi punti compensa punteggio e rotazione, ma non ricostruisce i rally o le sostituzioni successivi. Verifica formazione e servizio dopo modifiche storiche.')
+            visible = [a for a in actions if a['set'] == set_no]
+            if not visible:
+                st.info('Nessuna azione in questo set.')
+            else:
+                rows = [{'Ora': a['created'][11:19], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': outcome_label(a['outcome']), 'Zona corpo': a.get('body_zone') or 'Non indicata', 'Traiettoria attacco':'Segnata' if a.get('attack_path') else 'Non indicata', 'Pallino ricezione':'Segnato' if a.get('reception_point') else 'Non indicato', 'Punto alzata': 'Segnato' if a.get('set_point') else 'Non indicato'} for a in reversed(visible)]
+                st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+                aids = {a['id']: a for a in visible}
+                def action_label(x):
+                    a = aids[x]
+                    return f"{a['created'][11:19]} · {players[a['player_id']]['name'] if a['player_id'] else 'Squadra'} · {a['skill']} · {a['outcome']} · {x[:6]}"
+                aid = st.selectbox('Azione da correggere', list(reversed(aids)), format_func=action_label, key='choose_action_' + mid)
+                a = aids[aid]
+                new_skill = st.selectbox('Fondamentale corretto', list(OUTCOMES), index=list(OUTCOMES).index(a['skill']), key='correct_skill_' + aid)
+                options = OUTCOMES[new_skill]
+                new_outcome = st.selectbox('Esito corretto', options, format_func=outcome_label, index=options.index(a['outcome']) if a['outcome'] in options else 0, key='correct_outcome_' + aid + new_skill)
+                new_pid = None
+                if new_skill != 'Altro':
+                    if not players:
+                        st.warning('Aggiungi una giocatrice prima di attribuire questo fondamentale.')
+                        return
+                    all_pids = list(players)
+                    new_pid = st.selectbox('Giocatrice corretta', all_pids, index=all_pids.index(a['player_id']) if a['player_id'] in all_pids else 0, format_func=lambda x: label_player(players[x]), key='correct_player_' + aid)
+                new_set = st.number_input('Set corretto', 1, 5, a['set'], key='correct_set_' + aid)
+                body_options = [None] + BODY_ZONES
+                corrected_body = a.get('body_zone')
+                if new_skill == 'Ricezione':
+                    corrected_body = st.selectbox('Zona del corpo corretta', body_options, index=body_options.index(a.get('body_zone')), format_func=lambda z: z or 'Non indicata', key='correct_body_' + aid)
+                correction_area = st.container()
+                attack_edit_key='attack_edit_' + aid
+                if new_skill=='Attacco':
+                    st.session_state.setdefault(attack_edit_key,copy.deepcopy(a.get('attack_path') or {}))
+                    edited_path=st.session_state[attack_edit_key]
+                    st.caption('Modifica la traiettoria: scegli partenza o arrivo e clicca sul campo. Poi premi Salva correzione.')
+                    target=st.radio('Punto della traiettoria da correggere',['Partenza','Arrivo'],horizontal=True,key='edit_attack_target_' + aid)
+                    try:
+                        from streamlit_image_coordinates import streamlit_image_coordinates
+                    except ImportError:
+                        st.image(attack_image(edited_path,new_outcome),use_container_width=True)
+                    else:
+                        clicked=streamlit_image_coordinates(attack_image(edited_path,new_outcome),width=click_width,key='edit_attack_component_' + aid,cursor='crosshair')
+                        if clicked:
+                            event=clicked.get('unix_time',str(clicked));event_key='edit_attack_event_' + aid
+                            if st.session_state.get(event_key)!=event:
+                                st.session_state[event_key]=event
+                                point=reception_point_from_click(clicked)
+                                if point:
+                                    edited_path['start' if target=='Partenza' else 'end']=point
+                                    st.rerun()
+                    if st.button('Rimuovi traiettoria',key='clear_attack_path_' + aid):
+                        st.session_state[attack_edit_key]={}
+                        st.rerun()
+                reception_edit_key='reception_edit_' + aid
+                if new_skill=='Ricezione':
+                    st.session_state.setdefault(reception_edit_key,copy.deepcopy(a.get('reception_point')))
+                    st.caption('Correggi il pallino cliccando su qualsiasi punto della foto, anche fuori dal corpo. Poi premi Salva correzione.')
+                    try:
+                        from streamlit_image_coordinates import streamlit_image_coordinates
+                    except ImportError:
+                        st.image(reception_photo(st.session_state[reception_edit_key],new_outcome),use_container_width=True)
+                    else:
+                        edit_click=streamlit_image_coordinates(reception_photo(st.session_state[reception_edit_key],new_outcome),width=click_width,key='edit_reception_component_' + aid,cursor='crosshair')
+                        if edit_click:
+                            event=edit_click.get('unix_time',str(edit_click))
+                            event_key='reception_edit_event_' + aid
+                            if st.session_state.get(event_key)!=event:
+                                st.session_state[event_key]=event
+                                point=reception_point_from_click(edit_click)
+                                if point:
+                                    st.session_state[reception_edit_key]=point
+                                    st.rerun()
+                    if st.button('Rimuovi pallino ricezione',key='clear_reception_' + aid):
+                        st.session_state[reception_edit_key]=None
+                        st.rerun()
+                corrected_target = a.get('target_player_id')
+                corrected_zone = a.get('target_zone')
+                if new_skill == 'Palleggio':
+                    destination_players = [None] + list(players)
+                    corrected_target = st.selectbox('Destinataria corretta dell’alzata', destination_players,
+                        index=destination_players.index(corrected_target) if corrected_target in destination_players else 0,
+                        format_func=lambda x:'Non indicata' if x is None else label_player(players[x]), key='edit_target_' + aid)
+                    destination_zones = [None,'1','2','3','4','5','6']
+                    corrected_zone = st.selectbox('Zona corretta dell’alzata', destination_zones,
+                        index=destination_zones.index(corrected_zone) if corrected_zone in destination_zones else 0,
+                        format_func=lambda x:'Non indicata' if x is None else 'Posto ' + x, key='edit_target_zone_' + aid)
+                editing_net_key = 'edit_net_point_' + aid
+                if new_skill == 'Palleggio':
+                    st.session_state.setdefault(editing_net_key,copy.deepcopy(a.get('set_point')))
+                    st.caption('Correggi il punto dell’alzata cliccando sulla rete. Salva poi con Salva correzione.')
+                    try:
+                        from streamlit_image_coordinates import streamlit_image_coordinates
+                    except ImportError:
+                        st.image(net_image(st.session_state[editing_net_key],outcome=new_outcome),use_container_width=True)
+                    else:
+                        edit_click = streamlit_image_coordinates(net_image(st.session_state[editing_net_key],outcome=new_outcome),width=click_width,key='edit_net_component_' + aid,cursor='crosshair')
+                        if edit_click:
+                            event = edit_click.get('unix_time',str(edit_click))
+                            event_key = 'edit_net_event_' + aid
+                            if st.session_state.get(event_key) != event:
+                                st.session_state[event_key] = event
+                                point = net_point_from_click(edit_click)
+                                if point:
+                                    st.session_state[editing_net_key] = point
+                                    st.rerun()
+                                else:
+                                    st.warning('Seleziona un punto sulla rete tra le bande bianche.')
+                    if st.button('Rimuovi punto dell’alzata',key='clear_net_' + aid):
+                        st.session_state[editing_net_key] = None
+                        st.rerun()
+                with correction_area:
+                    if st.button('Salva correzione', key='correct_save_' + aid):
+                        edited_attack=st.session_state.get(attack_edit_key,{}) if new_skill=='Attacco' else {}
+                        if edited_attack and not(edited_attack.get('start') and edited_attack.get('end')):
+                            st.warning('Completa partenza e arrivo oppure rimuovi la traiettoria prima di salvare.')
+                            st.stop()
+                        a['attack_path']=copy.deepcopy(edited_attack) if edited_attack else None
+                        a['reception_point']=st.session_state.get(reception_edit_key) if new_skill=='Ricezione' else None
+                        a['set_point'] = st.session_state.get(editing_net_key) if new_skill == 'Palleggio' else None
+                        a['target_player_id'] = corrected_target if new_skill == 'Palleggio' else None
+                        a['target_zone'] = corrected_zone if new_skill == 'Palleggio' else None
+
+                        if corrected_body != a.get('body_zone'):
+                            a['body_point'] = None
+                        a['body_zone'] = corrected_body
+                        side = point_side(new_skill, new_outcome)
+                        if side and (m['sets'][int(new_set)-1][side] >= 100 or (side == 'us' and any(v is None for v in court_for(m, int(new_set)).values()))):
+                            st.warning('Verifica punteggio e formazione del set prima di attribuire il punto.')
+                            st.stop()
+                        old_set = a['set']
+                        latest_in_set = next((q['id'] for q in reversed(actions) if q['set'] == old_set), None) == aid
+                        same_effect = (old_set == int(new_set) and point_side(a['skill'], a['outcome']) == side)
+                        if a.get('live_version') == 2 and not same_effect:
+                            before = a.get('service_before', False) if old_set == int(new_set) else service_for(m, int(new_set))
+                            revert_live_event(m, a, restore_service=latest_in_set)
+                            a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set))
+                            current_service = service_for(m, int(new_set))
+                            apply_live_event(m, a, before=before)
+                            if not latest_in_set:
+                                m['service'][str(int(new_set))] = current_service
+                        else:
+                            a.update(skill=new_skill, outcome=new_outcome, player_id=new_pid, set=int(new_set))
+                        commit('Azione corretta. Le statistiche sono state ricalcolate.')
+                confirm = st.checkbox('Confermo di voler eliminare questa azione', key='dela_' + aid)
+                if st.button('Elimina azione', disabled=not confirm, key='delab_' + aid):
+                    latest_in_set = next((q['id'] for q in reversed(actions) if q['set'] == a['set']), None) == aid
+                    revert_live_event(m, a, restore_service=latest_in_set)
+                    data['actions'] = [q for q in data['actions'] if q['id'] != aid]
+                    commit('Azione eliminata.')
+
+        pending_point = st.session_state.pop('band_point_popup', None)
+        if show_point_popup and pending_point and not clicked_pid and pending_point['match_id'] in matches:
+            @st.dialog('Efficienza delle bande dopo il punto', width='large')
+            def show_band_point(payload):
+                current_match = matches[payload['match_id']]
+                point_label = 'Punto nostro' if payload['side'] == 'us' else 'Punto avversario'
+                st.markdown('**' + point_label + ' · Set ' + str(payload['set']) +
+                            ' · Noi ' + str(payload['score_us']) + ' – ' + str(payload['score_them']) + '**')
+                if st.button('Continua la rilevazione', key='close_band_point_' + payload['action_id'], type='primary', use_container_width=True):
+                    st.rerun()
+                st.caption('Bande: giocatrici con ruolo Banda nella rosa. Valori aggiornati includendo il punto appena salvato.')
+                for title, number in [('Set attuale', payload['set']), ('Totale partita', None)]:
+                    st.markdown('**' + title + '**')
+                    band_rows = band_efficiency_rows(data, payload['match_id'], number)
+                    if band_rows:
+                        frame = pd.DataFrame(band_rows)
+                        for indicator in ['Efficienza ricezione %', 'Efficienza attacco %']:
+                            frame[indicator] = frame[indicator].map(lambda value: '—' if pd.isna(value) else f'{value:.1f}%')
+                        st.dataframe(frame, hide_index=True, use_container_width=True)
+                    else:
+                        st.info('Nessuna banda presente nella rosa: assegna il ruolo Banda alle giocatrici interessate.')
+                st.caption('Ricezione = (perfette − errori) / ricezioni × 100. Attacco = (punti − errori − murati) / attacchi × 100. Senza tentativi: —. Le efficienze possono essere negative.')
+            show_band_point(pending_point)
+
+        live_detail_summary(data['actions'], players, mid, int(set_no), compact)
+
     elif page == 'Assistente statistiche':
         st.header('Assistente statistiche · cosa migliorare')
-        st.caption('Analisi automatica offline basata su regole e statistiche reali. Non è un’IA generativa e non richiede Internet né chiavi API.')
+        st.caption('Analisi automatica offline basata su regole e statistiche reali. Non è un’IA generativa e non richiede Internet né chiavi API. Le soglie sono orientative, non giudizi sul valore delle giocatrici.')
         if not matches:
             st.info('Crea una partita e registra le prime azioni per ottenere consigli.')
             return
         left, right = st.columns(2)
-        selection = left.multiselect('Partite da leggere (vuoto = tutte)', [m['id'] for m in sorted_matches],
-                                     format_func=lambda x: label_match(matches[x]), key='coach_matches')
+        selection = left.multiselect('Partite da leggere (vuoto = tutte)', [m['id'] for m in sorted_matches], format_func=lambda x: label_match(matches[x]), key='coach_matches')
         set_filter = right.selectbox('Set da leggere', ['Tutti', 1, 2, 3, 4, 5], key='coach_set')
-        focus = st.selectbox('Ambito', [None] + list(players),
-                             format_func=lambda pid: 'Squadra e tutte le giocatrici' if pid is None else label_player(players[pid]),
-                             key='coach_player')
+        focus = st.selectbox('Ambito', [None] + list(players), format_func=lambda pid: 'Squadra e tutte le giocatrici' if pid is None else label_player(players[pid]), key='coach_player')
         minimum = st.slider('Minimo tentativi per formulare un consiglio', 5, 30, 10, key='coach_minimum')
         chosen = set(selection or matches.keys())
-        actions = [a for a in data['actions'] if a['match_id'] in chosen and
-                   (set_filter == 'Tutti' or a['set'] == set_filter) and (focus is None or a.get('player_id') == focus)]
+        actions = [a for a in data['actions'] if a['match_id'] in chosen and (set_filter == 'Tutti' or a['set'] == set_filter) and (focus is None or a.get('player_id') == focus)]
         if not actions:
-            st.info('Nessuna azione nei filtri selezionati.')
+            st.info('Nessuna azione nei filtri selezionati. Cambia i filtri o continua la rilevazione.')
             return
         report = local_coach_report(actions, {} if focus else players, minimum)
         scope = players[focus]['name'] if focus else 'Squadra'
@@ -2562,7 +2381,7 @@ def main():
             with st.expander('Tutti i consigli · squadra e individuali'):
                 st.dataframe(pd.DataFrame(report['priorities']), hide_index=True, use_container_width=True)
         else:
-            st.info('Nei fondamentali con abbastanza tentativi non emergono criticità rispetto alle soglie scelte.')
+            st.info('Nei fondamentali con abbastanza tentativi non emergono criticità rispetto alle soglie scelte. Non significa assenza di problemi: valuta anche qualità della rilevazione e osservazioni in campo.')
         if report['strengths']:
             with st.expander('Punti di forza da mantenere'):
                 for item in report['strengths']:
@@ -2573,6 +2392,225 @@ def main():
                     st.write(item)
         if report['scarce']:
             st.caption('Campione insufficiente, nessun giudizio: ' + ' · '.join(report['scarce']))
+        with st.expander('Come leggere i consigli e le formule'):
+            st.write('Ricezione e appoggio: (perfette − errori) / tentativi. Battuta e muro: (punti − errori) / tentativi. Attacco: (punti − errori − murati) / tentativi. Difesa: positive / tentativi. Tutti i valori sono percentuali; le efficienze possono essere negative.')
+            st.write('Soglie di riferimento: ricezione 30%, appoggio 40%, attacco 25%, battuta e muro 0%, difesa positiva 50%; alzate difficili sotto 25%. Errori almeno 20% attivano un consiglio. Priorità alta: errori almeno 30% oppure scostamento di almeno 20 punti percentuali. Il minimo tentativi è regolabile.')
+            st.caption('I risultati descrivono soltanto azioni registrate: non misurano minuti giocati, avversarie o difficoltà del pallone. Nei campioni inferiori a 30 tentativi il giudizio è particolarmente provvisorio. Le sequenze senza contesto storico non vengono inventate. Adatta esercizi e carico a età, livello e condizioni fisiche.')
+        text_lines = [f'ASSISTENTE STATISTICHE — {scope}', f'Azioni: {len(actions)} · Minimo tentativi: {minimum}', 'Analisi locale a regole, non IA generativa.', '']
+        for row in report['priorities']:
+            text_lines.extend([f"{row['Ambito']} — {row['Fondamentale']} — {row['Priorità']}", f"{row['Indicatore']}: {row['Valore %']}% su {row['Tentativi']} tentativi; errori {row['Errori %']}%", row['Consiglio'], row['Esercizio'], row['Obiettivo'], ''])
+        text_lines.extend(report['strengths'] + report['phases'] + report['scarce'])
+        st.download_button('Scarica rapporto consigli TXT', '\n'.join(text_lines).encode('utf-8'), 'consigli_statistiche.txt', 'text/plain', key='coach_export')
+
+    elif page in ('Panoramica', 'Analisi e confronti'):
+        st.header('Panoramica della squadra' if page == 'Panoramica' else 'Analisi e confronti')
+        if not matches:
+            st.info('Inizia dalla Rosa, poi crea una partita. Le statistiche compariranno dopo le prime azioni.')
+            return
+        selection = st.multiselect('Partite da analizzare (nessuna selezione = tutte)', [m['id'] for m in sorted_matches], format_func=lambda x: label_match(matches[x]), key='analysis_matches_' + page)
+        chosen = set(selection or matches.keys())
+        set_filter = st.selectbox('Filtra per set', ['Tutti', 1, 2, 3, 4, 5], key='analysis_set_' + page)
+        actions = [a for a in data['actions'] if a['match_id'] in chosen and (set_filter == 'Tutti' or a['set'] == set_filter)]
+        phase_filter = st.selectbox('Filtra per origine delle azioni', ['Tutte le azioni', 'Da appoggio', 'Da alzata imprecisa / negativa'], key='phase_filter_' + page)
+        if phase_filter != 'Tutte le azioni':
+            phase_field = 'from_appoggio' if phase_filter == 'Da appoggio' else 'from_imprecise_setting'
+            actions = [a for a in actions if a.get(phase_field)]
+        totals = statistics(actions)
+        cols = st.columns(4)
+        for col, key in zip(cols, ['Punti rilevati', 'Ace', 'Muri punto', 'Errori / attacchi murati']):
+            col.metric(key, totals[key])
+        st.caption('Punti rilevati ≠ punteggio ufficiale: dipendono dalle azioni inserite. I confronti mostrano volumi e percentuali, non una classifica assoluta del valore delle giocatrici.')
+        rows = []
+        for p in data['players']:
+            pa = [a for a in actions if a['player_id'] == p['id']]
+            rows.append({'Giocatrice': p['name'], 'Maglia': p['number'], 'Ruolo': p['role'], **statistics(pa)})
+        if rows:
+            summary_keys = ['Giocatrice', 'Maglia', 'Ruolo', 'Azioni', 'Punti rilevati', 'Ace', 'Punti attacco', 'Muri punto', 'Palleggi', 'Palleggi perfetti', 'Palleggio perfetto %', 'Ricezione positiva %', 'Efficienza ricezione %', 'Efficienza battuta %', 'Efficienza muro %', 'Efficienza attacco %', 'Errori / attacchi murati']
+            st.subheader('Riepilogo individuale')
+            st.dataframe(pd.DataFrame(rows)[summary_keys], hide_index=True, use_container_width=True)
+            st.download_button('Esporta statistiche individuali CSV', csv_bytes(rows), 'statistiche_giocatrici.csv', 'text/csv')
+        st.subheader('Origine delle azioni · appoggio e alzata difficile')
+        st.caption('Il filtro origine in alto si applica anche a tutti i fondamentali, alle giocatrici e ai set. Contesto registrato nelle nuove azioni dello stesso scambio: il collegamento si interrompe a ogni punto. Le vecchie azioni prive di contesto non vengono attribuite automaticamente. I gruppi possono sovrapporsi; non sommarli.')
+        phase_rows = phase_summary(actions)
+        st.dataframe(pd.DataFrame(phase_rows), hide_index=True, use_container_width=True)
+        phase_player_rows = []
+        for athlete in data['players']:
+            for row in phase_summary([a for a in actions if a.get('player_id') == athlete['id']]):
+                phase_player_rows.append({'Giocatrice': athlete['name'], **row})
+        if phase_player_rows:
+            st.dataframe(pd.DataFrame(phase_player_rows), hide_index=True, use_container_width=True)
+            st.download_button('Esporta azioni per origine e giocatrice CSV',csv_bytes(phase_player_rows),'azioni_per_origine.csv','text/csv',key='phase_export_' + page)
+        st.subheader('Qualità del palleggio · esiti e percentuali')
+        quality = setting_quality_rows(actions, players)
+        if quality:
+            st.dataframe(quality, hide_index=True, use_container_width=True)
+            st.download_button('Esporta qualità del palleggio CSV', csv_bytes(quality), 'qualita_palleggio.csv', 'text/csv', key='quality_csv_' + page)
+        else:
+            st.info('Nessun palleggio nei filtri selezionati.')
+        st.caption('Conteggi separati #, +, -, /, =. Percentuali sui tentativi della palleggiatrice, compresi gli esiti senza coordinate.')
+        st.subheader('Distribuzione palleggi · zone e destinatarie')
+        distribution = setting_distribution(actions, players)
+        if distribution:
+            st.dataframe(pd.DataFrame(distribution), hide_index=True, use_container_width=True)
+            st.download_button('Esporta distribuzione CSV',csv_bytes(distribution),'distribuzione_palleggi.csv','text/csv',key='distribution_export_' + page)
+            st.markdown('**Distribuzione per zona**')
+            zone_frame = pd.DataFrame(distribution).groupby(['Palleggiatrice','Zona destinazione'],as_index=False,dropna=False)['Alzate'].sum()
+            zone_frame['Distribuzione %'] = (100 * zone_frame['Alzate'] / zone_frame.groupby('Palleggiatrice')['Alzate'].transform('sum')).round(1)
+            st.dataframe(zone_frame,hide_index=True,use_container_width=True)
+            st.markdown('**Distribuzione per giocatrice destinataria**')
+            player_frame = pd.DataFrame(distribution).groupby(['Palleggiatrice','Giocatrice destinataria'],as_index=False,dropna=False)['Alzate'].sum()
+            player_frame['Distribuzione %'] = (100 * player_frame['Alzate'] / player_frame.groupby('Palleggiatrice')['Alzate'].transform('sum')).round(1)
+            st.dataframe(player_frame,hide_index=True,use_container_width=True)
+
+        else:
+            st.info('Registra i palleggi e le destinazioni oppure il successivo attacco nello stesso scambio.')
+        with st.expander('Cosa allenare per migliorare'):
+            st.caption('Suggerimenti orientativi dai dati rilevati, non diagnosi. Soglie operative: almeno 5 tentativi; ricezione sotto 30%, attacco sotto 25%, almeno 25% alzate difficili. Adatta volumi e recuperi a età, livello e carico; interrompi in caso di dolore.')
+            st.dataframe(pd.DataFrame(training_suggestions(actions)),hide_index=True,use_container_width=True)
+        st.subheader('Fondamentali · squadra, giocatrici e set')
+        st.caption('Ogni fondamentale mostra tutti gli esiti: conteggi, percentuali e indicatori specifici. Le quattro tabelle rispettano le partite e il set selezionati in alto. Se scegli più partite, Set 1 somma i primi set delle partite selezionate, e così via. Le righe a zero non indicano necessariamente che la giocatrice abbia giocato.')
+        detail_skill = st.selectbox('Fondamentale da analizzare', list(OUTCOMES), key='detail_skill_' + page)
+        detail_sets = list(range(1, 6)) if set_filter == 'Tutti' else [int(set_filter)]
+        detail_groups = [
+            ('Totale squadra', False, False, 'squadra'),
+            ('Totale per giocatrice', True, False, 'giocatrici'),
+            ('Squadra divisa per set', False, True, 'squadra_set'),
+            ('Ogni giocatrice divisa per set', True, True, 'giocatrici_set'),
+        ]
+        for title, per_player, per_set, suffix in detail_groups:
+            st.markdown('**' + title + ' · ' + detail_skill + '**')
+            detail_rows = fundamental_rows(actions, players, detail_skill, per_player, per_set, detail_sets)
+            if detail_rows:
+                st.dataframe(pd.DataFrame(detail_rows), hide_index=True, use_container_width=True)
+                st.download_button('Esporta ' + title.lower() + ' CSV', csv_bytes(detail_rows),
+                                   'fondamentale_' + suffix + '.csv', 'text/csv', key='detail_csv_' + page + suffix)
+            else:
+                st.info('Nessuna giocatrice presente nella rosa.')
+        all_details = []
+        for skill in OUTCOMES:
+            for title, per_player, per_set, suffix in detail_groups:
+                for row in fundamental_rows(actions, players, skill, per_player, per_set, detail_sets):
+                    all_details.append({'Vista': title, **row})
+        if all_details:
+            all_columns = list(dict.fromkeys(k for row in all_details for k in row))
+            normalized_details = [{k: row.get(k, '') for k in all_columns} for row in all_details]
+            st.download_button('Esporta tutti i fondamentali, giocatrici e set CSV', csv_bytes(normalized_details),
+                               'fondamentali_completi.csv', 'text/csv', key='all_details_csv_' + page)
+        st.caption('Le percentuali sono calcolate sui tentativi del singolo fondamentale nella relativa riga; senza tentativi restano vuote. Le azioni non attribuite a una giocatrice compaiono in una riga separata e sono incluse nel totale squadra.')
+        st.subheader('Mappe delle ricezioni · giocatrice per giocatrice')
+        st.caption('Pallino blu pieno: ricezione positiva (2) o perfetta (3). Pallino bianco: ricezione negativa (1). Pallino rosso: errore (0) / ace subito. Gli ace realizzati in battuta non sono inclusi.')
+        st.caption('Un pallino rappresenta una ricezione nella posizione esatta selezionata sulla foto, anche fuori dal corpo. I punti coincidenti possono sovrapporsi; i conteggi completi sono mostrati sotto. Le vecchie ricezioni senza coordinate su questa foto non vengono collocate automaticamente.')
+        map_default = [pid for pid in players if any(a['player_id'] == pid and a['skill']=='Ricezione' for a in actions)]
+        map_selection = st.multiselect('Giocatrici da mostrare nelle mappe', [None] + list(players), default=map_default,
+                                       format_func=lambda x:'Totale squadra' if x is None else label_player(players[x]), key='body_maps_players_' + page)
+        if not map_selection:
+            st.info('Seleziona le giocatrici per visualizzarne le sagome. Registra ricezioni con la zona del corpo per popolare le mappe.')
+        export_maps = []
+        for start in range(0,len(map_selection),2):
+            map_columns = st.columns(2)
+            for column,pid in zip(map_columns,map_selection[start:start+2]):
+                with column:
+                    pa = [a for a in actions if (pid is None or a['player_id']==pid) and a['skill']=='Ricezione']
+                    png,map_rows = reception_map(pa)
+                    st.markdown('**' + ('Totale squadra' if pid is None else label_player(players[pid]).replace('*','')) + '**')
+                    st.image(png, use_container_width=True)
+                    total_count = len(pa)
+                    no_zone = sum(not a.get('reception_point') for a in pa)
+                    counts = Counter(reception_category(a) for a in pa)
+                    st.caption(f"Ricezioni: {total_count} · Rosse: {counts['Errore / ace subito']} · Bianche: {counts['Negativa']} · Blu: {counts['Positiva'] + counts['Perfetta']} · Senza punto sulla foto: {no_zone}")
+                    st.download_button('Scarica mappa PNG',png,'mappa_ricezioni_' + ('squadra' if pid is None else str(players[pid]['number']) + '_' + pid[:6]) + '.png','image/png',key='download_body_map_' + page + (pid or 'squadra'))
+                    if map_rows:
+                        st.dataframe(pd.DataFrame(map_rows),hide_index=True,use_container_width=True)
+                    legacy=[a for a in pa if not a.get('reception_point') and a.get('body_zone') in [z for z,kind,points in BODY_SHAPES]]
+                    if legacy:
+                        with st.expander('Dati precedenti · sagoma anatomica'):
+                            st.caption('Queste zone sono state registrate sulla vecchia sagoma. Aggiorna il pallino dal registro per collocarle sulla nuova foto.')
+                            st.image(legacy_reception_map(legacy)[0],use_container_width=True)
+
+                    export_maps.extend({'Giocatrice':players[pid]['name'] if pid is not None else 'Totale squadra', 'Maglia':players[pid]['number'] if pid is not None else '', **row} for row in map_rows)
+        if export_maps:
+            st.download_button('Esporta tutte le mappe in CSV',csv_bytes(export_maps),'mappe_ricezioni.csv','text/csv',key='body_maps_csv_' + page)
+        with st.expander('Traiettorie degli attacchi per giocatrice'):
+            attack_players=[pid for pid in players if any(a['player_id']==pid and a['skill']=='Attacco' for a in actions)]
+            if not attack_players:
+                st.info('Registra gli attacchi con partenza e arrivo per vedere il riepilogo.')
+            else:
+                attack_pid=st.selectbox('Giocatrice · traiettorie',attack_players + [None],format_func=lambda x:'Totale squadra' if x is None else label_player(players[x]),key='attack_summary_' + page)
+                attack_outcomes=st.multiselect('Esiti attacco da visualizzare',OUTCOMES['Attacco'],format_func=outcome_label,key='attack_outcomes_' + page)
+                attacks=[a for a in actions if (attack_pid is None or a['player_id']==attack_pid) and a['skill']=='Attacco' and (not attack_outcomes or a['outcome'] in attack_outcomes)]
+                st.caption(ATTACK_LEGEND + '. Le frecce collegano partenza e arrivo; le coordinate sono grafiche, non distanze reali.')
+                image=attack_image(actions=attacks);st.image(image,use_container_width=True)
+                output=io.BytesIO();image.save(output,'PNG')
+                st.download_button('Scarica traiettorie PNG',output.getvalue(),'traiettorie_' + (attack_pid[:6] if attack_pid is not None else 'squadra') + '.png','image/png',key='attack_png_' + page)
+                st.caption('Attacchi: ' + str(len(attacks)) + ' · Senza traiettoria: ' + str(sum(not a.get('attack_path') for a in attacks)))
+        with st.expander('Riepilogo alzate sulla rete'):
+            setting_players = [pid for pid in players if any(a['player_id']==pid and a['skill']=='Palleggio' for a in actions)]
+            if not setting_players:
+                st.info('Registra palleggi con un punto sulla rete per visualizzare il riepilogo.')
+            else:
+                setting_pid = st.selectbox('Giocatrice · alzate',setting_players + [None],format_func=lambda x:'Totale squadra' if x is None else label_player(players[x]),key='setting_summary_' + page)
+                setting_actions = [a for a in actions if (setting_pid is None or a['player_id']==setting_pid) and a['skill']=='Palleggio']
+                st.caption('Blu: positive e perfette. Bianco: imprecise / negative. Rosso: errori. Sono posizioni grafiche sulla foto, non misure reali di distanza o altezza.')
+                image = net_image(actions=setting_actions)
+                st.image(image,use_container_width=True)
+                output = io.BytesIO();image.save(output,'PNG')
+                st.download_button('Scarica mappa alzate PNG',output.getvalue(),'alzate_' + (setting_pid[:6] if setting_pid is not None else 'squadra') + '.png','image/png',key='download_setting_' + page)
+                st.caption('Palleggi rilevati: ' + str(len(setting_actions)) + ' · Senza punto: ' + str(sum(not a.get('set_point') for a in setting_actions)))
+        with st.expander('Riepilogo delle zone del corpo'):
+            st.caption('Zone riferite alla persona colpita dalla palla, non necessariamente alla giocatrice che esegue il fondamentale. Il riepilogo rispetta i filtri di partite e set.')
+            body_players = [None] + list(players)
+            body_player = st.selectbox('Filtra per giocatrice che ha eseguito l’azione', body_players,
+                                      format_func=lambda x: 'Tutte le giocatrici' if x is None else label_player(players[x]), key='body_summary_player_' + page)
+            body_skills = st.multiselect('Filtra fondamentali per le zone corpo', ['Ricezione'], key='body_summary_skills_' + page)
+            body_actions = [a for a in actions if a['skill']=='Ricezione' and (body_player is None or a['player_id'] == body_player) and (not body_skills or a['skill'] in body_skills)]
+            counts = Counter(a['body_zone'] for a in body_actions if a.get('body_zone'))
+            if counts:
+                body_rows = [{'Zona del corpo': zone, 'Azioni': count} for zone, count in counts.most_common()]
+                st.dataframe(pd.DataFrame(body_rows), hide_index=True, use_container_width=True)
+                st.download_button('Esporta riepilogo zone corpo CSV', csv_bytes(body_rows), 'zone_corpo.csv', 'text/csv')
+            else:
+                st.info('Nessuna zona del corpo registrata nei filtri selezionati.')
+            st.caption('Azioni senza zona indicata: ' + str(sum(not a.get('body_zone') for a in body_actions)))
+        st.subheader('Statistiche di squadra')
+        st.dataframe(pd.DataFrame([{'Indicatore': k, 'Valore': v if v is not None else '—'} for k, v in totals.items()]).astype(str), hide_index=True, use_container_width=True)
+        st.download_button('Esporta statistiche squadra CSV', csv_bytes([totals]), 'statistiche_squadra.csv', 'text/csv')
+        match_rows = [{'Data': m['date'], 'Avversaria': m['opponent'], 'Competizione': m['competition'], 'Risultato set': match_result(m), 'Punti rilevati': statistics([a for a in actions if a['match_id'] == m['id']])['Punti rilevati']} for m in sorted_matches if m['id'] in chosen]
+        st.subheader('Partite selezionate')
+        st.dataframe(pd.DataFrame(match_rows), hide_index=True, use_container_width=True)
+        if page == 'Analisi e confronti':
+            if players:
+                comparison = st.multiselect('Giocatrici da confrontare', list(players), default=list(players)[:min(3, len(players))], format_func=lambda x: label_player(players[x]))
+                compare_rows = [{'Giocatrice': label_player(players[p]), **statistics([a for a in actions if a['player_id'] == p])} for p in comparison]
+                if compare_rows:
+                    metric = st.selectbox('Indicatore del confronto', list(totals))
+                    st.bar_chart(pd.DataFrame(compare_rows).set_index('Giocatrice')[[metric]])
+                    st.dataframe(pd.DataFrame(compare_rows), hide_index=True, use_container_width=True)
+                trend_player = st.selectbox('Andamento nel tempo', [None] + list(players), format_func=lambda x: 'Intera squadra' if x is None else label_player(players[x]))
+                trend_metric = st.selectbox('Indicatore dell’andamento', list(totals), index=list(totals).index('Efficienza attacco %'))
+                trend = []
+                for m in sorted([m for m in data['matches'] if m['id'] in chosen], key=lambda m: m['date']):
+                    aa = [a for a in actions if a['match_id'] == m['id'] and (trend_player is None or a['player_id'] == trend_player)]
+                    trend.append({'Partita': label_match(m) + ' · ' + m['id'][:6], trend_metric: statistics(aa)[trend_metric]})
+                st.line_chart(pd.DataFrame(trend).set_index('Partita'))
+            raw = [{'Data partita': matches[a['match_id']]['date'], 'Avversaria': matches[a['match_id']]['opponent'], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': outcome_label(a['outcome']), 'Zona corpo': a.get('body_zone') or 'Non indicata', 'Punto corpo X': (a.get('body_point') or {}).get('x', ''), 'Punto corpo Y': (a.get('body_point') or {}).get('y', ''), 'Da appoggio':a.get('from_appoggio',False), 'Da alzata imprecisa':a.get('from_imprecise_setting',False), 'Destinataria alzata':players.get(a.get('target_player_id'),{}).get('name',''), 'Zona alzata':a.get('target_zone') or '', 'Posto attacco':a.get('attack_zone') or '', 'Attacco partenza X':((a.get('attack_path') or {}).get('start') or {}).get('x',''), 'Attacco partenza Y':((a.get('attack_path') or {}).get('start') or {}).get('y',''), 'Attacco arrivo X':((a.get('attack_path') or {}).get('end') or {}).get('x',''), 'Attacco arrivo Y':((a.get('attack_path') or {}).get('end') or {}).get('y',''), 'Ricezione foto X':(a.get('reception_point') or {}).get('x',''), 'Ricezione foto Y':(a.get('reception_point') or {}).get('y',''), 'Alzata X':(a.get('set_point') or {}).get('x',''), 'Alzata Y':(a.get('set_point') or {}).get('y',''), 'Registrata': a['created']} for a in actions]
+            if raw:
+                st.download_button('Esporta registro azioni CSV', csv_bytes(raw), 'registro_azioni.csv', 'text/csv')
+        with st.expander('Come si leggono le statistiche'):
+            st.markdown('''- **Ace %** = ace / battute × 100.
+- **Ricezione positiva %** = (perfette + positive) / ricezioni × 100.
+- **Ricezione perfetta %** = perfette / ricezioni × 100.
+- **Efficienza ricezione %** = (ricezioni perfette − errori di ricezione) / tutte le ricezioni × 100. Le positive e negative sono incluse nel totale ma non nel numeratore.
+- **Efficienza battuta %** = (ace − errori di battuta) / tutte le battute × 100.
+- **Efficienza muro %** = (muri punto − errori muro) / tutte le azioni muro rilevate × 100, compresi i tocchi utili. Non misura i tentativi di muro non registrati.
+- Queste sono le definizioni adottate nell’app; le convenzioni possono variare tra sistemi di rilevazione. Le efficienze possono essere negative.
+- **Palleggio perfetto %** = palleggi perfetti / palleggi × 100. Un errore di palleggio (0) assegna un punto avversario.
+- **Attacco vincente %** = punti in attacco / attacchi × 100.
+- **Efficienza attacco %** = (punti − errori − attacchi murati) / attacchi × 100. Può essere negativa.
+- **Difesa positiva %** = difese positive / difese × 100.
+- **Errori / attacchi murati** somma errori di battuta, ricezione, palleggio, attacco, muro, attacchi murati ed errori squadra. Non comprende automaticamente le difese negative.
+- **Punti rilevati** somma ace, attacchi punto, muri punto e altri punti squadra. Non inserire lo stesso punto anche in “Altro”.
+- **— / valore vuoto** significa che non ci sono tentativi: non è uno 0%.
+- I valori sono riferiti alle partite e ai set selezionati; non rappresentano statistiche complete se alcune azioni non sono state rilevate.''')
 
     else:
         st.header('Backup e impostazioni')
@@ -2586,11 +2624,17 @@ def main():
             else:
                 st.warning('Inserisci il nome della squadra.')
         st.subheader('Immagine di sfondo')
+        st.caption('Carica JPG, PNG o WEBP. L’immagine e le regolazioni vengono salvate e incluse nei backup.')
+        st.subheader('Regola trasparenza e leggibilità')
         transparency = st.slider('Trasparenza dello sfondo (%)', 0, 100, background_transparency,
-                                 key='background_transparency_control')
-        if transparency != background_transparency:
+                                 help='0%: foto pienamente visibile. 100%: foto nascosta dal colore verde petrolio.', key='background_transparency_control')
+        panels = st.slider('Opacità dei pannelli turchesi (%)', 65, 100, panel_opacity,
+                           help='Valori bassi: la foto si vede di più anche dietro i contenuti. 100%: pannelli turchesi completamente coprenti.', key='panel_opacity_control')
+        if transparency != background_transparency or panels != panel_opacity:
             settings['background_transparency'] = int(transparency)
+            settings['panel_opacity'] = int(panels)
             commit('Trasparenza aggiornata e salvata.')
+        st.caption('Le regolazioni si applicano automaticamente quando rilasci il cursore. Per una foto più evidente diminuisci entrambe le percentuali. I pannelli restano almeno al 65% per aiutare la lettura.')
         image_upload = st.file_uploader('Scegli lo sfondo', type=['jpg', 'jpeg', 'png', 'webp'], key='background_upload')
         if image_upload and st.button('Applica immagine di sfondo'):
             try:
@@ -2613,239 +2657,32 @@ def main():
                 settings.pop('background', None)
                 commit('Sfondo rimosso.')
         st.subheader('Scarica un backup completo')
-        st.download_button('Scarica backup JSON', json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8'),
-                           f'volley_backup_{date.today().isoformat()}.json', 'application/json')
-        st.info('Ogni modifica viene salvata automaticamente. Prima del salvataggio viene conservata anche una copia dello stato precedente.')
+        st.download_button('Scarica backup JSON', json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8'), f'volley_backup_{date.today().isoformat()}.json', 'application/json')
+        st.info('Ogni modifica viene salvata automaticamente. Prima del salvataggio viene conservata anche una copia dello stato precedente. Scarica periodicamente un backup completo e conservalo altrove.')
         if BACKUP_FILE.exists():
-            st.download_button('Scarica la copia precedente', BACKUP_FILE.read_bytes(),
-                               'volley_copia_precedente.json', 'application/json')
+            st.download_button('Scarica la copia precedente', BACKUP_FILE.read_bytes(), 'volley_copia_precedente.json', 'application/json')
         st.subheader('Ripristina un backup')
-        st.warning('Il ripristino SOSTITUISCE i dati attuali: non li unisce.')
+        st.warning('Il ripristino SOSTITUISCE i dati attuali: non li unisce. Scarica prima un backup dei dati attuali.')
         uploaded = st.file_uploader('Seleziona un backup JSON di questa app', type=['json'])
         if uploaded:
             try:
-                imported = validate_data(json.loads(uploaded.getvalue().decode('utf-8-sig')))
+                payload = json.loads(uploaded.getvalue().decode('utf-8-sig'))
             except Exception:
-                st.error('Questo file non è un backup valido e compatibile. Nessun dato è stato modificato.')
+                st.error('Il file selezionato non è un file JSON leggibile. Nessun dato è stato modificato.')
             else:
-                st.write(f"Backup: {imported['team']} · {len(imported['players'])} giocatrici · {len(imported['matches'])} partite · {len(imported['actions'])} azioni")
-                confirm = st.checkbox('Confermo di voler sostituire i dati attuali con questo backup')
-                if st.button('Ripristina definitivamente', disabled=not confirm):
-                    data = imported
-                    commit('Backup ripristinato.')
-
-
-def legacy_analysis(data, players, matches, sorted_matches):
-    import streamlit as st
-    import pandas as pd
-    st.header('Tabelle complete · panoramica e confronti')
-    if not matches:
-        st.info('Inizia dalla Rosa, poi crea una partita. Le statistiche compariranno dopo le prime azioni.')
-        return
-    selection = st.multiselect('Partite da analizzare (nessuna selezione = tutte)', [m['id'] for m in sorted_matches], format_func=lambda x: _match_label(matches[x]), key='analysis_matches_' + 'dettaglio')
-    chosen = set(selection or matches.keys())
-    set_filter = st.selectbox('Filtra per set', ['Tutti', 1, 2, 3, 4, 5], key='analysis_set_' + 'dettaglio')
-    actions = [a for a in data['actions'] if a['match_id'] in chosen and (set_filter == 'Tutti' or a['set'] == set_filter)]
-    phase_filter = st.selectbox('Filtra per origine delle azioni', ['Tutte le azioni', 'Da appoggio', 'Da alzata imprecisa / negativa'], key='phase_filter_' + 'dettaglio')
-    if phase_filter != 'Tutte le azioni':
-        phase_field = 'from_appoggio' if phase_filter == 'Da appoggio' else 'from_imprecise_setting'
-        actions = [a for a in actions if a.get(phase_field)]
-    totals = statistics(actions)
-    cols = st.columns(4)
-    for col, key in zip(cols, ['Punti rilevati', 'Ace', 'Muri punto', 'Errori / attacchi murati']):
-        col.metric(key, totals[key])
-    st.caption('Punti rilevati ≠ punteggio ufficiale: dipendono dalle azioni inserite. I confronti mostrano volumi e percentuali, non una classifica assoluta del valore delle giocatrici.')
-    rows = []
-    for p in data['players']:
-        pa = [a for a in actions if a['player_id'] == p['id']]
-        rows.append({'Giocatrice': p['name'], 'Maglia': p['number'], 'Ruolo': p['role'], **statistics(pa)})
-    if rows:
-        summary_keys = ['Giocatrice', 'Maglia', 'Ruolo', 'Azioni', 'Punti rilevati', 'Ace', 'Punti attacco', 'Muri punto', 'Palleggi', 'Palleggi perfetti', 'Palleggio perfetto %', 'Ricezione positiva %', 'Efficienza ricezione %', 'Efficienza battuta %', 'Efficienza muro %', 'Efficienza attacco %', 'Errori / attacchi murati']
-        st.subheader('Riepilogo individuale')
-        st.dataframe(pd.DataFrame(rows)[summary_keys], hide_index=True, use_container_width=True)
-        st.download_button('Esporta statistiche individuali CSV', csv_bytes(rows), 'statistiche_giocatrici.csv', 'text/csv')
-    st.subheader('Origine delle azioni · appoggio e alzata difficile')
-    st.caption('Il filtro origine in alto si applica anche a tutti i fondamentali, alle giocatrici e ai set. Contesto registrato nelle nuove azioni dello stesso scambio: il collegamento si interrompe a ogni punto. Le vecchie azioni prive di contesto non vengono attribuite automaticamente. I gruppi possono sovrapporsi; non sommarli.')
-    phase_rows = phase_summary(actions)
-    st.dataframe(pd.DataFrame(phase_rows), hide_index=True, use_container_width=True)
-    phase_player_rows = []
-    for athlete in data['players']:
-        for row in phase_summary([a for a in actions if a.get('player_id') == athlete['id']]):
-            phase_player_rows.append({'Giocatrice': athlete['name'], **row})
-    if phase_player_rows:
-        st.dataframe(pd.DataFrame(phase_player_rows), hide_index=True, use_container_width=True)
-        st.download_button('Esporta azioni per origine e giocatrice CSV',csv_bytes(phase_player_rows),'azioni_per_origine.csv','text/csv',key='phase_export_' + 'dettaglio')
-    st.subheader('Qualità del palleggio · esiti e percentuali')
-    quality = setting_quality_rows(actions, players)
-    if quality:
-        st.dataframe(quality, hide_index=True, use_container_width=True)
-        st.download_button('Esporta qualità del palleggio CSV', csv_bytes(quality), 'qualita_palleggio.csv', 'text/csv', key='quality_csv_' + 'dettaglio')
-    else:
-        st.info('Nessun palleggio nei filtri selezionati.')
-    st.caption('Conteggi separati #, +, -, /, =. Percentuali sui tentativi della palleggiatrice, compresi gli esiti senza coordinate.')
-    st.subheader('Distribuzione palleggi · zone e destinatarie')
-    distribution = setting_distribution(actions, players)
-    if distribution:
-        st.dataframe(pd.DataFrame(distribution), hide_index=True, use_container_width=True)
-        st.download_button('Esporta distribuzione CSV',csv_bytes(distribution),'distribuzione_palleggi.csv','text/csv',key='distribution_export_' + 'dettaglio')
-        st.markdown('**Distribuzione per zona**')
-        zone_frame = pd.DataFrame(distribution).groupby(['Palleggiatrice','Zona destinazione'],as_index=False,dropna=False)['Alzate'].sum()
-        zone_frame['Distribuzione %'] = (100 * zone_frame['Alzate'] / zone_frame.groupby('Palleggiatrice')['Alzate'].transform('sum')).round(1)
-        st.dataframe(zone_frame,hide_index=True,use_container_width=True)
-        st.markdown('**Distribuzione per giocatrice destinataria**')
-        player_frame = pd.DataFrame(distribution).groupby(['Palleggiatrice','Giocatrice destinataria'],as_index=False,dropna=False)['Alzate'].sum()
-        player_frame['Distribuzione %'] = (100 * player_frame['Alzate'] / player_frame.groupby('Palleggiatrice')['Alzate'].transform('sum')).round(1)
-        st.dataframe(player_frame,hide_index=True,use_container_width=True)
-
-    else:
-        st.info('Registra i palleggi e le destinazioni oppure il successivo attacco nello stesso scambio.')
-    with st.expander('Cosa allenare per migliorare'):
-        st.caption('Suggerimenti orientativi dai dati rilevati, non diagnosi. Soglie operative: almeno 5 tentativi; ricezione sotto 30%, attacco sotto 25%, almeno 25% alzate difficili. Adatta volumi e recuperi a età, livello e carico; interrompi in caso di dolore.')
-        st.dataframe(pd.DataFrame(training_suggestions(actions)),hide_index=True,use_container_width=True)
-    st.subheader('Fondamentali · squadra, giocatrici e set')
-    st.caption('Ogni fondamentale mostra tutti gli esiti: conteggi, percentuali e indicatori specifici. Le quattro tabelle rispettano le partite e il set selezionati in alto. Se scegli più partite, Set 1 somma i primi set delle partite selezionate, e così via. Le righe a zero non indicano necessariamente che la giocatrice abbia giocato.')
-    detail_skill = st.selectbox('Fondamentale da analizzare', list(OUTCOMES), key='detail_skill_' + 'dettaglio')
-    detail_sets = list(range(1, 6)) if set_filter == 'Tutti' else [int(set_filter)]
-    detail_groups = [
-        ('Totale squadra', False, False, 'squadra'),
-        ('Totale per giocatrice', True, False, 'giocatrici'),
-        ('Squadra divisa per set', False, True, 'squadra_set'),
-        ('Ogni giocatrice divisa per set', True, True, 'giocatrici_set'),
-    ]
-    for title, per_player, per_set, suffix in detail_groups:
-        st.markdown('**' + title + ' · ' + detail_skill + '**')
-        detail_rows = fundamental_rows(actions, players, detail_skill, per_player, per_set, detail_sets)
-        if detail_rows:
-            st.dataframe(pd.DataFrame(detail_rows), hide_index=True, use_container_width=True)
-            st.download_button('Esporta ' + title.lower() + ' CSV', csv_bytes(detail_rows),
-                               'fondamentale_' + suffix + '.csv', 'text/csv', key='detail_csv_' + 'dettaglio' + suffix)
-        else:
-            st.info('Nessuna giocatrice presente nella rosa.')
-    all_details = []
-    for skill in OUTCOMES:
-        for title, per_player, per_set, suffix in detail_groups:
-            for row in fundamental_rows(actions, players, skill, per_player, per_set, detail_sets):
-                all_details.append({'Vista': title, **row})
-    if all_details:
-        all_columns = list(dict.fromkeys(k for row in all_details for k in row))
-        normalized_details = [{k: row.get(k, '') for k in all_columns} for row in all_details]
-        st.download_button('Esporta tutti i fondamentali, giocatrici e set CSV', csv_bytes(normalized_details),
-                           'fondamentali_completi.csv', 'text/csv', key='all_details_csv_' + 'dettaglio')
-    st.caption('Le percentuali sono calcolate sui tentativi del singolo fondamentale nella relativa riga; senza tentativi restano vuote. Le azioni non attribuite a una giocatrice compaiono in una riga separata e sono incluse nel totale squadra.')
-    st.subheader('Mappe delle ricezioni · giocatrice per giocatrice')
-    st.caption('Pallino blu pieno: ricezione positiva (2) o perfetta (3). Pallino bianco: ricezione negativa (1). Pallino rosso: errore (0) / ace subito. Gli ace realizzati in battuta non sono inclusi.')
-    st.caption('Un pallino rappresenta una ricezione nella posizione esatta selezionata sulla foto, anche fuori dal corpo. I punti coincidenti possono sovrapporsi; i conteggi completi sono mostrati sotto. Le vecchie ricezioni senza coordinate su questa foto non vengono collocate automaticamente.')
-    map_default = [pid for pid in players if any(a['player_id'] == pid and a['skill']=='Ricezione' for a in actions)]
-    map_selection = st.multiselect('Giocatrici da mostrare nelle mappe', [None] + list(players), default=map_default,
-                                   format_func=lambda x:'Totale squadra' if x is None else _player_label(players[x]), key='body_maps_players_' + 'dettaglio')
-    if not map_selection:
-        st.info('Seleziona le giocatrici per visualizzarne le sagome. Registra ricezioni con la zona del corpo per popolare le mappe.')
-    export_maps = []
-    for start in range(0,len(map_selection),2):
-        map_columns = st.columns(2)
-        for column,pid in zip(map_columns,map_selection[start:start+2]):
-            with column:
-                pa = [a for a in actions if (pid is None or a['player_id']==pid) and a['skill']=='Ricezione']
-                png,map_rows = reception_map(pa)
-                st.markdown('**' + ('Totale squadra' if pid is None else _player_label(players[pid]).replace('*','')) + '**')
-                st.image(png, use_container_width=True)
-                total_count = len(pa)
-                no_zone = sum(not a.get('reception_point') for a in pa)
-                counts = Counter(reception_category(a) for a in pa)
-                st.caption(f"Ricezioni: {total_count} · Rosse: {counts['Errore / ace subito']} · Bianche: {counts['Negativa']} · Blu: {counts['Positiva'] + counts['Perfetta']} · Senza punto sulla foto: {no_zone}")
-                st.download_button('Scarica mappa PNG',png,'mappa_ricezioni_' + ('squadra' if pid is None else str(players[pid]['number']) + '_' + pid[:6]) + '.png','image/png',key='download_body_map_' + 'dettaglio' + (pid or 'squadra'))
-                if map_rows:
-                    st.dataframe(pd.DataFrame(map_rows),hide_index=True,use_container_width=True)
-                legacy=[a for a in pa if not a.get('reception_point') and a.get('body_zone') in [z for z,kind,points in BODY_SHAPES]]
-                if legacy:
-                    with st.expander('Dati precedenti · sagoma anatomica'):
-                        st.caption('Queste zone sono state registrate sulla vecchia sagoma. Aggiorna il pallino dal registro per collocarle sulla nuova foto.')
-                        st.image(legacy_reception_map(legacy)[0],use_container_width=True)
-
-                export_maps.extend({'Giocatrice':players[pid]['name'] if pid is not None else 'Totale squadra', 'Maglia':players[pid]['number'] if pid is not None else '', **row} for row in map_rows)
-    if export_maps:
-        st.download_button('Esporta tutte le mappe in CSV',csv_bytes(export_maps),'mappe_ricezioni.csv','text/csv',key='body_maps_csv_' + 'dettaglio')
-    with st.expander('Traiettorie degli attacchi per giocatrice'):
-        attack_players=[pid for pid in players if any(a['player_id']==pid and a['skill']=='Attacco' for a in actions)]
-        if not attack_players:
-            st.info('Registra gli attacchi con partenza e arrivo per vedere il riepilogo.')
-        else:
-            attack_pid=st.selectbox('Giocatrice · traiettorie',attack_players + [None],format_func=lambda x:'Totale squadra' if x is None else _player_label(players[x]),key='attack_summary_' + 'dettaglio')
-            attack_outcomes=st.multiselect('Esiti attacco da visualizzare',OUTCOMES['Attacco'],format_func=outcome_label,key='attack_outcomes_' + 'dettaglio')
-            attacks=[a for a in actions if (attack_pid is None or a['player_id']==attack_pid) and a['skill']=='Attacco' and (not attack_outcomes or a['outcome'] in attack_outcomes)]
-            st.caption('Blu: punto · Bianco: in gioco · Rosso: errore / murato. Le frecce collegano partenza e arrivo; le coordinate sono grafiche, non distanze reali.')
-            image=attack_image(actions=attacks);st.image(image,use_container_width=True)
-            output=io.BytesIO();image.save(output,'PNG')
-            st.download_button('Scarica traiettorie PNG',output.getvalue(),'traiettorie_' + (attack_pid[:6] if attack_pid is not None else 'squadra') + '.png','image/png',key='attack_png_' + 'dettaglio')
-            st.caption('Attacchi: ' + str(len(attacks)) + ' · Senza traiettoria: ' + str(sum(not a.get('attack_path') for a in attacks)))
-    with st.expander('Riepilogo alzate sulla rete'):
-        setting_players = [pid for pid in players if any(a['player_id']==pid and a['skill']=='Palleggio' for a in actions)]
-        if not setting_players:
-            st.info('Registra palleggi con un punto sulla rete per visualizzare il riepilogo.')
-        else:
-            setting_pid = st.selectbox('Giocatrice · alzate',setting_players + [None],format_func=lambda x:'Totale squadra' if x is None else _player_label(players[x]),key='setting_summary_' + 'dettaglio')
-            setting_actions = [a for a in actions if (setting_pid is None or a['player_id']==setting_pid) and a['skill']=='Palleggio']
-            st.caption('Blu: positive e perfette. Bianco: imprecise / negative. Rosso: errori. Sono posizioni grafiche sulla foto, non misure reali di distanza o altezza.')
-            image = net_image(actions=setting_actions)
-            st.image(image,use_container_width=True)
-            output = io.BytesIO();image.save(output,'PNG')
-            st.download_button('Scarica mappa alzate PNG',output.getvalue(),'alzate_' + (setting_pid[:6] if setting_pid is not None else 'squadra') + '.png','image/png',key='download_setting_' + 'dettaglio')
-            st.caption('Palleggi rilevati: ' + str(len(setting_actions)) + ' · Senza punto: ' + str(sum(not a.get('set_point') for a in setting_actions)))
-    with st.expander('Riepilogo delle zone del corpo'):
-        st.caption('Zone riferite alla persona colpita dalla palla, non necessariamente alla giocatrice che esegue il fondamentale. Il riepilogo rispetta i filtri di partite e set.')
-        body_players = [None] + list(players)
-        body_player = st.selectbox('Filtra per giocatrice che ha eseguito l’azione', body_players,
-                                  format_func=lambda x: 'Tutte le giocatrici' if x is None else _player_label(players[x]), key='body_summary_player_' + 'dettaglio')
-        body_skills = st.multiselect('Filtra fondamentali per le zone corpo', ['Ricezione'], key='body_summary_skills_' + 'dettaglio')
-        body_actions = [a for a in actions if a['skill']=='Ricezione' and (body_player is None or a['player_id'] == body_player) and (not body_skills or a['skill'] in body_skills)]
-        counts = Counter(a['body_zone'] for a in body_actions if a.get('body_zone'))
-        if counts:
-            body_rows = [{'Zona del corpo': zone, 'Azioni': count} for zone, count in counts.most_common()]
-            st.dataframe(pd.DataFrame(body_rows), hide_index=True, use_container_width=True)
-            st.download_button('Esporta riepilogo zone corpo CSV', csv_bytes(body_rows), 'zone_corpo.csv', 'text/csv')
-        else:
-            st.info('Nessuna zona del corpo registrata nei filtri selezionati.')
-        st.caption('Azioni senza zona indicata: ' + str(sum(not a.get('body_zone') for a in body_actions)))
-    st.subheader('Statistiche di squadra')
-    st.dataframe(pd.DataFrame([{'Indicatore': k, 'Valore': v if v is not None else '—'} for k, v in totals.items()]).astype(str), hide_index=True, use_container_width=True)
-    st.download_button('Esporta statistiche squadra CSV', csv_bytes([totals]), 'statistiche_squadra.csv', 'text/csv')
-    match_rows = [{'Data': m['date'], 'Avversaria': m['opponent'], 'Competizione': m['competition'], 'Risultato set': match_result(m), 'Punti rilevati': statistics([a for a in actions if a['match_id'] == m['id']])['Punti rilevati']} for m in sorted_matches if m['id'] in chosen]
-    st.subheader('Partite selezionate')
-    st.dataframe(pd.DataFrame(match_rows), hide_index=True, use_container_width=True)
-    if players:
-        if players:
-            comparison = st.multiselect('Giocatrici da confrontare', list(players), default=list(players)[:min(3, len(players))], format_func=lambda x: _player_label(players[x]))
-            compare_rows = [{'Giocatrice': _player_label(players[p]), **statistics([a for a in actions if a['player_id'] == p])} for p in comparison]
-            if compare_rows:
-                metric = st.selectbox('Indicatore del confronto', list(totals))
-                st.bar_chart(pd.DataFrame(compare_rows).set_index('Giocatrice')[[metric]])
-                st.dataframe(pd.DataFrame(compare_rows), hide_index=True, use_container_width=True)
-            trend_player = st.selectbox('Andamento nel tempo', [None] + list(players), format_func=lambda x: 'Intera squadra' if x is None else _player_label(players[x]))
-            trend_metric = st.selectbox('Indicatore dell’andamento', list(totals), index=list(totals).index('Efficienza attacco %'))
-            trend = []
-            for m in sorted([m for m in data['matches'] if m['id'] in chosen], key=lambda m: m['date']):
-                aa = [a for a in actions if a['match_id'] == m['id'] and (trend_player is None or a['player_id'] == trend_player)]
-                trend.append({'Partita': _match_label(m) + ' · ' + m['id'][:6], trend_metric: statistics(aa)[trend_metric]})
-            st.line_chart(pd.DataFrame(trend).set_index('Partita'))
-        raw = [{'Data partita': matches[a['match_id']]['date'], 'Avversaria': matches[a['match_id']]['opponent'], 'Set': a['set'], 'Giocatrice': players[a['player_id']]['name'] if a['player_id'] else 'Squadra', 'Fondamentale': a['skill'], 'Esito': outcome_label(a['outcome']), 'Zona corpo': a.get('body_zone') or 'Non indicata', 'Punto corpo X': (a.get('body_point') or {}).get('x', ''), 'Punto corpo Y': (a.get('body_point') or {}).get('y', ''), 'Da appoggio':a.get('from_appoggio',False), 'Da alzata imprecisa':a.get('from_imprecise_setting',False), 'Destinataria alzata':players.get(a.get('target_player_id'),{}).get('name',''), 'Zona alzata':a.get('target_zone') or '', 'Posto attacco':a.get('attack_zone') or '', 'Attacco partenza X':((a.get('attack_path') or {}).get('start') or {}).get('x',''), 'Attacco partenza Y':((a.get('attack_path') or {}).get('start') or {}).get('y',''), 'Attacco arrivo X':((a.get('attack_path') or {}).get('end') or {}).get('x',''), 'Attacco arrivo Y':((a.get('attack_path') or {}).get('end') or {}).get('y',''), 'Ricezione foto X':(a.get('reception_point') or {}).get('x',''), 'Ricezione foto Y':(a.get('reception_point') or {}).get('y',''), 'Alzata X':(a.get('set_point') or {}).get('x',''), 'Alzata Y':(a.get('set_point') or {}).get('y',''), 'Registrata': a['created']} for a in actions]
-        if raw:
-            st.download_button('Esporta registro azioni CSV', csv_bytes(raw), 'registro_azioni.csv', 'text/csv')
-    with st.expander('Come si leggono le statistiche'):
-        st.markdown('''- **Ace %** = ace / battute × 100.
-- **Ricezione positiva %** = (perfette + positive) / ricezioni × 100.
-- **Ricezione perfetta %** = perfette / ricezioni × 100.
-- **Efficienza ricezione %** = (ricezioni perfette − errori di ricezione) / tutte le ricezioni × 100. Le positive e negative sono incluse nel totale ma non nel numeratore.
-- **Efficienza battuta %** = (ace − errori di battuta) / tutte le battute × 100.
-- **Efficienza muro %** = (muri punto − errori muro) / tutte le azioni muro rilevate × 100, compresi i tocchi utili. Non misura i tentativi di muro non registrati.
-- Queste sono le definizioni adottate nell’app; le convenzioni possono variare tra sistemi di rilevazione. Le efficienze possono essere negative.
-- **Palleggio perfetto %** = palleggi perfetti / palleggi × 100. Un errore di palleggio (0) assegna un punto avversario.
-- **Attacco vincente %** = punti in attacco / attacchi × 100.
-- **Efficienza attacco %** = (punti − errori − attacchi murati) / attacchi × 100. Può essere negativa.
-- **Difesa positiva %** = difese positive / difese × 100.
-- **Errori / attacchi murati** somma errori di battuta, ricezione, palleggio, attacco, muro, attacchi murati ed errori squadra. Non comprende automaticamente le difese negative.
-- **Punti rilevati** somma ace, attacchi punto, muri punto e altri punti squadra. Non inserire lo stesso punto anche in “Altro”.
-- **— / valore vuoto** significa che non ci sono tentativi: non è uno 0%.
-- I valori sono riferiti alle partite e ai set selezionati; non rappresentano statistiche complete se alcune azioni non sono state rilevate.''')
+                try:
+                    imported, fixes = import_backup(payload)
+                except Exception as error:
+                    st.error('Questo file non è un backup valido e compatibile con l’app. Nessun dato è stato modificato. Dettaglio: ' + str(error))
+                else:
+                    if fixes:
+                        st.info('Backup di una versione precedente adattato: ' + '; '.join(fixes) + '.')
+                    st.write(f"Backup: {imported['team']} · {len(imported['players'])} giocatrici · {len(imported['matches'])} partite · {len(imported['actions'])} azioni")
+                    confirm = st.checkbox('Confermo di voler sostituire i dati attuali con questo backup')
+                    if st.button('Ripristina definitivamente', disabled=not confirm):
+                        data = imported
+                        commit('Backup ripristinato.')
+        st.caption('Questa app usa un file dati separato e non modifica i dati dell’app allenamenti. Pensata per un solo operatore alla volta; non per modifiche simultanee da più dispositivi.')
 
 
 if __name__ == '__main__':
