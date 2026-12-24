@@ -228,7 +228,7 @@ def body_image(selected=None):
 
 
 
-RECEPTION_MARKERS = {'Errore / ace subito': ('#d82525', 'dot'), 'Negativa': ('#ffffff', 'dot'), 'Positiva': ('#1676df', 'dot'), 'Perfetta': ('#1676df', 'dot')}
+RECEPTION_MARKERS = {'Errore / ace subito': ('#d82525', 'dot'), 'Negativa': ('#ffffff', 'dot'), 'Positiva': ('#8fd8f5', 'dot'), 'Perfetta': ('#1676df', 'dot')}
 
 
 def reception_category(action):
@@ -424,7 +424,11 @@ def attack_start_from_setting(actions, match_id, set_no, attack_zone=None):
 
 
 def attack_color(outcome):
-    return '#1676df' if outcome=='Punto' else ('#ffffff' if outcome in ('In gioco','Negativa (-)') else '#d82525')
+    if outcome == 'Punto':
+        return '#1676df'
+    if outcome == 'In gioco':
+        return '#5cc8f2'
+    return '#ffffff' if outcome == 'Negativa (-)' else '#d82525'
 
 
 def attack_image(path=None, outcome=None, actions=None):
@@ -1088,13 +1092,13 @@ def live_detail_summary(actions, players, match_id, set_no, compact):
         with attack_tab:
             attacks = [a for a in selected if a['skill'] == 'Attacco']
             st.image(attack_image(actions=attacks), width=320 if compact else None)
-            st.caption('Blu: punto · Bianco: in gioco / negativo · Rosso: errore / murato. Freccia dalla partenza all’arrivo; coordinate grafiche, non distanze reali.')
+            st.caption('Blu: punto · Azzurro: in gioco · Bianco: negativo · Rosso: errore / murato. Freccia dalla partenza all’arrivo; coordinate grafiche, non distanze reali.')
             st.caption(f"Attacchi: {len(attacks)} · Senza traiettoria completa: {sum(not (a.get('attack_path', {}).get('start') and a.get('attack_path', {}).get('end')) for a in attacks)}")
         with reception_tab:
             receptions = [a for a in selected if a['skill'] == 'Ricezione']
             png, rows = reception_map(receptions)
             st.image(png, width=260 if compact else None)
-            st.caption('Blu: positiva / perfetta · Bianco: negativa / imprecisa · Rosso: errore / ace subito. Le ricezioni senza coordinate non vengono collocate arbitrariamente.')
+            st.caption('Blu: perfetta · Azzurro: positiva · Bianco: negativa / imprecisa · Rosso: errore / ace subito. Le ricezioni senza coordinate non vengono collocate arbitrariamente.')
             st.caption(f"Ricezioni: {len(receptions)} · Senza pallino: {sum(not a.get('reception_point') for a in receptions)}")
             if rows:
                 st.dataframe(rows, hide_index=True, use_container_width=True)
@@ -1412,20 +1416,22 @@ def _zone_map_image(rows, label='azioni'):
     cell_h = (bottom - top) / 2
     for index, zone in enumerate(['4', '3', '2', '5', '6', '1']):
         col, row = index % 3, index // 3
-        x0 = left + col * cell_w
-        y0 = top + row * cell_h
+        # Bordi interi: ritaglio e velo devono avere esattamente le stesse dimensioni.
+        x0, x1 = int(left + col * cell_w), int(left + (col + 1) * cell_w)
+        y0, y1 = int(top + row * cell_h), int(top + (row + 1) * cell_h)
         count, efficiency = rows.get(zone, (0, None))
         alpha = 0 if not count else int(60 + 165 * count / peak)
-        draw.rectangle((x0 + 2, y0 + 2, x0 + cell_w - 2, y0 + cell_h - 2), fill=None,
+        draw.rectangle((x0 + 2, y0 + 2, x1 - 2, y1 - 2), fill=None,
                        outline='#e8f6df', width=1 * SS)
         if alpha:
-            overlay = Image.new('RGBA', (int(cell_w), int(cell_h)), (217, 43, 31, alpha))
-            img.paste(Image.alpha_composite(img.crop((int(x0), int(y0), int(x0 + cell_w), int(y0 + cell_h))).convert('RGBA'), overlay).convert('RGB'), (int(x0), int(y0)))
+            box = (x0, y0, x1, y1)
+            overlay = Image.new('RGBA', (x1 - x0, y1 - y0), (217, 43, 31, alpha))
+            img.paste(Image.alpha_composite(img.crop(box).convert('RGBA'), overlay).convert('RGB'), (x0, y0))
         draw.text((x0 + 10 * SS, y0 + 9 * SS), 'Z' + zone, font=_font(13 * SS), fill='white', anchor='lt')
         if count:
-            draw.text((x0 + cell_w / 2, y0 + cell_h / 2 - 6 * SS), str(count), font=_font(26 * SS), fill='white', anchor='mm')
+            draw.text(((x0 + x1) / 2, (y0 + y1) / 2 - 6 * SS), str(count), font=_font(26 * SS), fill='white', anchor='mm')
             if efficiency is not None:
-                draw.text((x0 + cell_w / 2, y0 + cell_h / 2 + 20 * SS), f'{efficiency:+.0f}%', font=_font(13 * SS), fill='#fff6d8', anchor='mm')
+                draw.text(((x0 + x1) / 2, (y0 + y1) / 2 + 20 * SS), f'{efficiency:+.0f}%', font=_font(13 * SS), fill='#fff6d8', anchor='mm')
     draw.text((w / 2, 16 * SS), label, font=_font(13 * SS), fill='#d6fff7', anchor='mm')
     return img
 
@@ -1946,15 +1952,6 @@ def main():
                 commit('Giro corretto in senso orario.')
 
         with right:
-            cells = {}
-            for zone in ['4', '3', '2', '5', '6', '1']:
-                pid = court[zone]
-                if pid:
-                    colour = '#f5b731' if players[pid]['role'] == 'Libero' else '#e0392a'
-                    cells[zone] = (players[pid]['number'], players[pid]['name'].split()[-1][:9], colour)
-            st.image(court_image(cells, net_label='RETE'), use_container_width=True)
-            st.caption(('Noi in battuta' if service_for(m, set_no) else 'Noi in ricezione') +
-                       f' · Set {set_no} · {score["us"]}–{score["them"]}')
             match_actions = [a for a in data['actions'] if a['match_id'] == mid]
             if match_actions:
                 last = match_actions[-1]
@@ -2736,7 +2733,7 @@ def legacy_analysis(data, players, matches, sorted_matches):
                            'fondamentali_completi.csv', 'text/csv', key='all_details_csv_' + 'dettaglio')
     st.caption('Le percentuali sono calcolate sui tentativi del singolo fondamentale nella relativa riga; senza tentativi restano vuote. Le azioni non attribuite a una giocatrice compaiono in una riga separata e sono incluse nel totale squadra.')
     st.subheader('Mappe delle ricezioni · giocatrice per giocatrice')
-    st.caption('Pallino blu pieno: ricezione positiva (2) o perfetta (3). Pallino bianco: ricezione negativa (1). Pallino rosso: errore (0) / ace subito. Gli ace realizzati in battuta non sono inclusi.')
+    st.caption('Pallino blu: ricezione perfetta (3). Pallino azzurro: ricezione positiva (2). Pallino bianco: ricezione negativa (1). Pallino rosso: errore (0) / ace subito. Gli ace realizzati in battuta non sono inclusi.')
     st.caption('Un pallino rappresenta una ricezione nella posizione esatta selezionata sulla foto, anche fuori dal corpo. I punti coincidenti possono sovrapporsi; i conteggi completi sono mostrati sotto. Le vecchie ricezioni senza coordinate su questa foto non vengono collocate automaticamente.')
     map_default = [pid for pid in players if any(a['player_id'] == pid and a['skill']=='Ricezione' for a in actions)]
     map_selection = st.multiselect('Giocatrici da mostrare nelle mappe', [None] + list(players), default=map_default,
@@ -2755,7 +2752,7 @@ def legacy_analysis(data, players, matches, sorted_matches):
                 total_count = len(pa)
                 no_zone = sum(not a.get('reception_point') for a in pa)
                 counts = Counter(reception_category(a) for a in pa)
-                st.caption(f"Ricezioni: {total_count} · Rosse: {counts['Errore / ace subito']} · Bianche: {counts['Negativa']} · Blu: {counts['Positiva'] + counts['Perfetta']} · Senza punto sulla foto: {no_zone}")
+                st.caption(f"Ricezioni: {total_count} · Rosse: {counts['Errore / ace subito']} · Bianche: {counts['Negativa']} · Azzurre: {counts['Positiva']} · Blu: {counts['Perfetta']} · Senza punto sulla foto: {no_zone}")
                 st.download_button('Scarica mappa PNG',png,'mappa_ricezioni_' + ('squadra' if pid is None else str(players[pid]['number']) + '_' + pid[:6]) + '.png','image/png',key='download_body_map_' + 'dettaglio' + (pid or 'squadra'))
                 if map_rows:
                     st.dataframe(pd.DataFrame(map_rows),hide_index=True,use_container_width=True)
@@ -2776,7 +2773,7 @@ def legacy_analysis(data, players, matches, sorted_matches):
             attack_pid=st.selectbox('Giocatrice · traiettorie',attack_players + [None],format_func=lambda x:'Totale squadra' if x is None else _player_label(players[x]),key='attack_summary_' + 'dettaglio')
             attack_outcomes=st.multiselect('Esiti attacco da visualizzare',OUTCOMES['Attacco'],format_func=outcome_label,key='attack_outcomes_' + 'dettaglio')
             attacks=[a for a in actions if (attack_pid is None or a['player_id']==attack_pid) and a['skill']=='Attacco' and (not attack_outcomes or a['outcome'] in attack_outcomes)]
-            st.caption('Blu: punto · Bianco: in gioco · Rosso: errore / murato. Le frecce collegano partenza e arrivo; le coordinate sono grafiche, non distanze reali.')
+            st.caption('Blu: punto · Azzurro: in gioco · Bianco: negativo · Rosso: errore / murato. Le frecce collegano partenza e arrivo; le coordinate sono grafiche, non distanze reali.')
             image=attack_image(actions=attacks);st.image(image,use_container_width=True)
             output=io.BytesIO();image.save(output,'PNG')
             st.download_button('Scarica traiettorie PNG',output.getvalue(),'traiettorie_' + (attack_pid[:6] if attack_pid is not None else 'squadra') + '.png','image/png',key='attack_png_' + 'dettaglio')
