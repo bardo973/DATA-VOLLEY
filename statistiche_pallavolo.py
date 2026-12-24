@@ -1627,14 +1627,15 @@ def main():
     background_transparency = settings.get('background_transparency', 15)
     panel_opacity = max(65, settings.get('panel_opacity', 80))
     if background:
-        if st.session_state.get('bg_len') != len(background):
+        current_bg = hash(background)
+        if st.session_state.get('bg_key') != current_bg:
             raw = base64.b64decode(background)
             static_dir = APP_DIR / 'static'
             static_dir.mkdir(exist_ok=True)
             background_file = static_dir / 'background.jpg'
             if not background_file.exists() or hashlib.sha256(background_file.read_bytes()).digest() != hashlib.sha256(raw).digest():
                 background_file.write_bytes(raw)
-            st.session_state['bg_len'] = len(background)
+            st.session_state['bg_key'] = current_bg
             st.session_state['bg_digest'] = hashlib.sha256(raw).hexdigest()[:12]
         if st.get_option('server.enableStaticServing'):
             digest = st.session_state.get('bg_digest') or ''
@@ -2632,6 +2633,8 @@ def main():
                 confirm = st.checkbox('Confermo di voler sostituire i dati attuali con questo backup')
                 if st.button('Ripristina definitivamente', disabled=not confirm):
                     data = imported
+                    st.session_state['data'] = imported
+                    st.session_state.pop('stats_pick', None)
                     commit('Backup ripristinato.')
 
 
