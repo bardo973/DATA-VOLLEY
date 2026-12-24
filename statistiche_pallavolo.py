@@ -302,8 +302,7 @@ def legacy_reception_map(actions):
     draw.text((24,1115), 'Ricezioni per zona · numero = palloni rilevati', font=title_font, fill='#073e39')
     for i,(category,(color,style)) in enumerate(RECEPTION_MARKERS.items()):
         cy=1163+i*40
-        draw.ellipse((26,cy-13,52,cy+13), fill=color,
-                     outline='#073e39' if color=='#ffffff' else color, width=1)
+        paste_ball(canvas, 39, cy, 13, color)
         draw.text((66,cy),category,font=font,fill='#073e39',anchor='lm')
     buffer = io.BytesIO()
     canvas.save(buffer,'PNG')
@@ -334,8 +333,7 @@ def reception_photo(point=None, outcome=None, actions=None):
         if category and action.get('reception_point'):
             markers.append((action['reception_point'],RECEPTION_MARKERS[category][0]))
     for position,color in markers:
-        x,y=round(position['x']*(image.width-1)),round(position['y']*(image.height-1))
-        draw.ellipse((x-8,y-8,x+8,y+8),fill=color,outline='#073e39' if color=='#ffffff' else '#ffffff',width=2)
+        paste_ball(image, position['x']*image.width, position['y']*image.height, 10, color)
     return image
 
 
@@ -346,10 +344,10 @@ def reception_map(actions):
     canvas.paste(image,(0,0))
     draw=ImageDraw.Draw(canvas)
     font=ImageFont.load_default(size=18)
-    draw.text((16,image.height+12),'Un pallino = una ricezione · posizione sulla foto',font=font,fill='#073e39')
+    draw.text((16,image.height+12),'Un pallone = una ricezione · posizione sulla foto',font=font,fill='#073e39')
     for i,(label,(color,style)) in enumerate(RECEPTION_MARKERS.items()):
         cy=image.height+54+i*35
-        draw.ellipse((18,cy-9,36,cy+9),fill=color,outline='#073e39' if color=='#ffffff' else color,width=1)
+        paste_ball(canvas, 27, cy, 10, color)
         draw.text((48,cy),label,font=font,fill='#073e39',anchor='lm')
     counts=Counter((a.get('body_zone') or 'Zona non indicata',reception_category(a)) for a in actions if reception_category(a))
     rows=[{'Zona del corpo':zone,'Categoria':category,'Ricezioni':count} for (zone,category),count in counts.items()]
@@ -383,26 +381,34 @@ def net_point_from_click(clicked):
         x, y = clicked['x']/width, clicked['y']/height
     except (KeyError, TypeError, ZeroDivisionError):
         return None
-    if NET_BOUNDS[0] <= x <= NET_BOUNDS[2] and NET_BOUNDS[1] <= y <= NET_BOUNDS[3]:
+    # Tutta la foto: sopra la rete si segna l’altezza, sotto la distanza dalla rete.
+    if 0 <= x <= 1 and 0 <= y <= 1:
         return {'x': x, 'y': y}
     return None
 
 
+def net_color(outcome):
+    """Blu: perfetta · Azzurro: positiva · Bianco: imprecisa o negativa · Rosso: errore."""
+    symbol = outcome_symbol(outcome)
+    if symbol == '#':
+        return '#1676df'
+    if symbol == '+':
+        return '#8fd8f5'
+    return '#d82525' if symbol == '=' else '#ffffff'
+
+
 def net_image(point=None, actions=None, outcome=None):
-    from PIL import Image, ImageDraw
+    from PIL import Image
     image = Image.open(io.BytesIO(base64.b64decode(NET_PNG))).convert('RGB')
-    draw = ImageDraw.Draw(image)
-    color = '#1676df' if outcome is not None and outcome_symbol(outcome) in ('#','+') else ('#d82525' if outcome is not None and outcome_symbol(outcome)=='=' else ('#ffffff' if outcome is not None else '#ffba47'))
-    marks = [(point, color)] if point else []
-    if actions:
-        for a in actions:
-            position = a.get('set_point')
-            if position:
-                color = '#1676df' if outcome_symbol(a['outcome']) in ('#','+') else ('#d82525' if outcome_symbol(a['outcome'])=='=' else '#ffffff')
-                marks.append((position, color))
+    marks = []
+    if point:
+        marks.append((point, net_color(outcome) if outcome is not None else '#ffba47'))
+    for a in actions or []:
+        position = a.get('set_point')
+        if position:
+            marks.append((position, net_color(a['outcome'])))
     for position, color in marks:
-        x,y = round(position['x']*image.width),round(position['y']*image.height)
-        draw.ellipse((x-7,y-7,x+7,y+7), fill=color, outline='#ffffff' if color!='#ffffff' else '#073e39', width=2)
+        paste_ball(image, position['x'] * image.width, position['y'] * image.height, 11, color)
     return image
 
 
@@ -460,6 +466,43 @@ def attack_image(path=None, outcome=None, actions=None):
             draw.ellipse((target[0]-6,target[1]-6,target[0]+6,target[1]+6),fill=color,outline='#17372d',width=1)
         draw.ellipse((origin[0]-7,origin[1]-7,origin[0]+7,origin[1]+7),fill=color,outline='#17372d',width=2)
     return image
+
+
+@lru_cache(maxsize=128)
+def _ball_image(radius, color):
+    """Pallone da pallavolo: cerchio del colore dell’esito con le cuciture classiche."""
+    from PIL import Image, ImageDraw, ImageChops
+    r = int(radius)
+    pad = 2
+    size = 2 * r + 2 * pad
+    image = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    centre = size / 2
+    ink = (11, 46, 37, 255)
+    draw.ellipse((pad, pad, size - pad, size - pad), fill=color, outline=ink,
+                 width=max(1, round(r * 0.14)))
+    seams = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(seams)
+    width = max(1, round(r * 0.10))
+    pen.arc((centre - 1.35 * r, centre - 1.05 * r, centre + 0.55 * r, centre + 1.05 * r),
+            -62, 62, fill=ink, width=width)
+    pen.arc((centre - 0.55 * r, centre - 1.05 * r, centre + 1.35 * r, centre + 1.05 * r),
+            118, 242, fill=ink, width=width)
+    pen.arc((centre - 1.05 * r, centre - 1.35 * r, centre + 1.05 * r, centre - 0.55 * r),
+            28, 152, fill=ink, width=width)
+    pen.arc((centre - 1.05 * r, centre + 0.55 * r, centre + 1.05 * r, centre + 1.35 * r),
+            208, 332, fill=ink, width=width)
+    mask = Image.new('L', (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((pad, pad, size - pad, size - pad), fill=255)
+    seams.putalpha(ImageChops.multiply(seams.getchannel('A'), mask))
+    image.alpha_composite(seams)
+    return image
+
+
+def paste_ball(image, x, y, radius, color):
+    """Incolla un pallone centrato in (x, y)."""
+    ball = _ball_image(int(radius), color)
+    image.paste(ball, (int(round(x)) - ball.width // 2, int(round(y)) - ball.height // 2), ball)
 
 
 def uid():
@@ -563,7 +606,7 @@ def validate_data(data):
         if reception_point is not None and (a['skill']!='Ricezione' or not isinstance(reception_point,dict) or any(type(reception_point.get(k)) not in (int,float) or not 0 <= reception_point[k] <= 1 for k in ('x','y'))):
             raise ValueError('Il punto della ricezione non è valido.')
         net_point = a.get('set_point')
-        if net_point is not None and (a['skill'] != 'Palleggio' or not isinstance(net_point,dict) or any(type(net_point.get(k)) not in (int,float) for k in ('x','y')) or not NET_BOUNDS[0] <= net_point['x'] <= NET_BOUNDS[2] or not NET_BOUNDS[1] <= net_point['y'] <= NET_BOUNDS[3]):
+        if net_point is not None and (a['skill'] != 'Palleggio' or not isinstance(net_point,dict) or any(type(net_point.get(k)) not in (int,float) for k in ('x','y')) or not 0 <= net_point['x'] <= 1 or not 0 <= net_point['y'] <= 1):
             raise ValueError('Il punto dell’alzata non è valido.')
         if a.get('body_zone') is not None and a.get('body_zone') not in BODY_ZONES:
             raise ValueError('Una zona del corpo non è valida.')
@@ -1088,7 +1131,7 @@ def live_detail_summary(actions, players, match_id, set_no, compact):
         selected = [a for a in actions if a['match_id'] == match_id
                     and (scope == 'Intera partita' or a['set'] == set_no)
                     and (pid is None or a.get('player_id') == pid)]
-        attack_tab, reception_tab, setting_tab = st.tabs(['Direzioni attacco', 'Ricezioni e pallini', 'Palleggio'])
+        attack_tab, reception_tab, setting_tab = st.tabs(['Direzioni attacco', 'Ricezioni e palloni', 'Palleggio'])
         with attack_tab:
             attacks = [a for a in selected if a['skill'] == 'Attacco']
             st.image(attack_image(actions=attacks), width=320 if compact else None)
@@ -1099,13 +1142,13 @@ def live_detail_summary(actions, players, match_id, set_no, compact):
             png, rows = reception_map(receptions)
             st.image(png, width=260 if compact else None)
             st.caption('Blu: perfetta · Azzurro: positiva · Bianco: negativa / imprecisa · Rosso: errore / ace subito. Le ricezioni senza coordinate non vengono collocate arbitrariamente.')
-            st.caption(f"Ricezioni: {len(receptions)} · Senza pallino: {sum(not a.get('reception_point') for a in receptions)}")
+            st.caption(f"Ricezioni: {len(receptions)} · Senza pallone: {sum(not a.get('reception_point') for a in receptions)}")
             if rows:
                 st.dataframe(rows, hide_index=True, use_container_width=True)
         with setting_tab:
             settings = [a for a in selected if a['skill'] == 'Palleggio']
             st.image(net_image(actions=settings), width=320 if compact else None)
-            st.caption('Blu: positiva / perfetta · Bianco: negativa / imprecisa · Rosso: errore. Percentuali sui palleggi della singola giocatrice, inclusi quelli senza punto.')
+            st.caption('Blu: perfetta · Azzurro: positiva · Bianco: imprecisa o negativa · Rosso: errore. Percentuali sui palleggi della singola giocatrice, inclusi quelli senza punto.')
             if settings:
                 quality = setting_quality_rows(settings, players)
                 st.markdown('**Qualità del palleggio**')
@@ -1878,7 +1921,7 @@ def main():
                 zone = st.selectbox('Zona di destinazione', zones, index=default_zone,
                                     format_func=lambda x: 'Non indicata' if x is None else 'Posto ' + x,
                                     key='detail_target_zone')
-                st.caption('Clicca il punto dell’alzata sulla rete: si salva subito.')
+                st.caption('Clicca dove arriva l’alzata: sulla rete, più in alto per le alzate alte, più in basso per quelle basse o lontane dalla rete. Si salva subito.')
                 if streamlit_image_coordinates is None:
                     st.image(net_image(None, outcome=outcome), width=320)
                 else:
@@ -1891,7 +1934,6 @@ def main():
                             record_action(pid, skill, outcome, vote, set_point=point,
                                           target_player_id=destination, target_zone=zone)
                             return
-                        st.warning('Clicca tra le due bande bianche della rete.')
             if st.button('Salva senza dettaglio', use_container_width=True, key='detail_skip'):
                 record_action(pid, skill, outcome, vote)
             if st.button('Annulla', use_container_width=True, key='detail_cancel'):
@@ -2733,8 +2775,8 @@ def legacy_analysis(data, players, matches, sorted_matches):
                            'fondamentali_completi.csv', 'text/csv', key='all_details_csv_' + 'dettaglio')
     st.caption('Le percentuali sono calcolate sui tentativi del singolo fondamentale nella relativa riga; senza tentativi restano vuote. Le azioni non attribuite a una giocatrice compaiono in una riga separata e sono incluse nel totale squadra.')
     st.subheader('Mappe delle ricezioni · giocatrice per giocatrice')
-    st.caption('Pallino blu: ricezione perfetta (3). Pallino azzurro: ricezione positiva (2). Pallino bianco: ricezione negativa (1). Pallino rosso: errore (0) / ace subito. Gli ace realizzati in battuta non sono inclusi.')
-    st.caption('Un pallino rappresenta una ricezione nella posizione esatta selezionata sulla foto, anche fuori dal corpo. I punti coincidenti possono sovrapporsi; i conteggi completi sono mostrati sotto. Le vecchie ricezioni senza coordinate su questa foto non vengono collocate automaticamente.')
+    st.caption('Pallone blu: ricezione perfetta (3). Pallone azzurro: ricezione positiva (2). Pallone bianco: ricezione negativa (1). Pallone rosso: errore (0) / ace subito. Gli ace realizzati in battuta non sono inclusi.')
+    st.caption('Un pallone rappresenta una ricezione nella posizione esatta selezionata sulla foto, anche fuori dal corpo. I punti coincidenti possono sovrapporsi; i conteggi completi sono mostrati sotto. Le vecchie ricezioni senza coordinate su questa foto non vengono collocate automaticamente.')
     map_default = [pid for pid in players if any(a['player_id'] == pid and a['skill']=='Ricezione' for a in actions)]
     map_selection = st.multiselect('Giocatrici da mostrare nelle mappe', [None] + list(players), default=map_default,
                                    format_func=lambda x:'Totale squadra' if x is None else _player_label(players[x]), key='body_maps_players_' + 'dettaglio')
@@ -2785,7 +2827,7 @@ def legacy_analysis(data, players, matches, sorted_matches):
         else:
             setting_pid = st.selectbox('Giocatrice · alzate',setting_players + [None],format_func=lambda x:'Totale squadra' if x is None else _player_label(players[x]),key='setting_summary_' + 'dettaglio')
             setting_actions = [a for a in actions if (setting_pid is None or a['player_id']==setting_pid) and a['skill']=='Palleggio']
-            st.caption('Blu: positive e perfette. Bianco: imprecise / negative. Rosso: errori. Sono posizioni grafiche sulla foto, non misure reali di distanza o altezza.')
+            st.caption('Blu: perfette · Azzurro: positive · Bianco: imprecise o negative · Rosso: errori. Il pallone si può segnare in tutta la foto: sopra la rete vale l’altezza, sotto la distanza dalla rete. Posizioni grafiche, non misure reali.')
             image = net_image(actions=setting_actions)
             st.image(image,use_container_width=True)
             output = io.BytesIO();image.save(output,'PNG')
