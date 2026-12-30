@@ -1348,6 +1348,95 @@ def rating_bars_html(entries, title='Valutazioni di tutte le giocatrici'):
             f'<div class="legend">Colore = livello medio dei voti: {legend}</div></div>')
 
 
+def compare_bar_row(label, value_a, value_b):
+    '''Due barre (A e B) sulla stessa scala, con la linea tratteggiata sullo zero.'''
+    values = [v for v in (value_a, value_b) if v is not None]
+    if not values:
+        return ''
+    lo = min(0.0, min(values))
+    hi = max(0.0, max(values))
+    if hi == lo:
+        hi = lo + 1.0
+
+    def pos(value):
+        return max(0.0, min(100.0, (value - lo) / (hi - lo) * 100))
+
+    zero = pos(0)
+    lines = []
+    for tag, value in (('a', value_a), ('b', value_b)):
+        if value is None:
+            fill = ''
+        else:
+            point = pos(value)
+            left = min(zero, point)
+            width = max(1.2, abs(point - zero))
+            if left + width > 100:
+                width = 100 - left
+            fill = (f'<div class="cmp-fill {tag}" style="left:{left:.1f}%;'
+                    f'width:{width:.1f}%"></div>')
+        number = '—' if value is None else f'{value:+.0f}%'
+        lines.append(f'<div class="cmp-line"><span class="cmp-tag {tag}">{tag.upper()}</span>'
+                     f'<div class="cmp-track">{fill}<div class="cmp-zero" '
+                     f'style="left:{zero:.1f}%"></div></div>'
+                     f'<b class="cmp-num">{number}</b></div>')
+    return (f'<div class="cmp-row"><div class="cmp-label">{_esc(label)}</div>'
+            f'<div class="cmp-lines">{"".join(lines)}</div></div>')
+
+
+def comparison_html(player_a, player_b, actions_a, actions_b):
+    '''Confronto fra due giocatrici: schede, barre per fondamentale e tabella del delta.'''
+    def card(player, acts, tag):
+        rating = rating_index(acts)
+        eff = efficiency_index(acts)
+        stats = statistics(acts)
+        shirt = f'<span class="shirt{" lib" if player["role"] == "Libero" else ""}">'
+        shirt += f'{player["number"]}</span>'
+        rating_txt = '—' if rating is None else f'{rating:.0f}'
+        eff_txt = '—' if eff is None else f'{eff:+.0f}%'
+        return (f'<div class="cmp-card {tag}">'
+                f'<div class="cmp-who"><span class="cmp-tag {tag}">{tag.upper()}</span>'
+                f'{shirt}{_esc(player["name"])}<span class="role">{player["role"]}</span></div>'
+                f'<div class="cmp-nums">'
+                f'<div><b>{rating_txt}</b><span>Val</span></div>'
+                f'<div><b>{eff_txt}</b><span>Eff</span></div>'
+                f'<div><b>{stats["Punti rilevati"]}</b><span>Pt</span></div>'
+                f'<div><b>{stats["Errori / attacchi murati"]}</b><span>Err</span></div>'
+                f'<div><b>{len(acts)}</b><span>Az</span></div>'
+                f'</div></div>')
+
+    bars = []
+    rows = []
+    for skill in SKILL_ORDER:
+        sa = [x for x in actions_a if x['skill'] == skill]
+        sb = [x for x in actions_b if x['skill'] == skill]
+        va = statistics(sa)[SKILL_METRIC[skill]] if sa else None
+        vb = statistics(sb)[SKILL_METRIC[skill]] if sb else None
+        if va is None and vb is None:
+            continue
+        bars.append(compare_bar_row(skill, va, vb))
+        a_txt = '—' if va is None else f'{va:+.0f}%'
+        b_txt = '—' if vb is None else f'{vb:+.0f}%'
+        if va is None or vb is None:
+            diff_txt = '<span class="na">—</span>'
+            best_txt = '<span class="na">—</span>'
+        else:
+            diff = va - vb
+            cls = 'pos' if diff > 0 else ('neg' if diff < 0 else 'zero')
+            diff_txt = f'<span class="{cls}">{diff:+.0f}%</span>'
+            best_txt = '<b>A</b>' if diff > 0 else ('<b>B</b>' if diff < 0 else 'pari')
+        rows.append([_esc(skill), f'{a_txt} <span class="cmp-n">({len(sa)} az)</span>',
+                     f'{b_txt} <span class="cmp-n">({len(sb)} az)</span>', diff_txt, best_txt])
+    if not rows:
+        return ''
+    table = table_html(['Fondamentale', 'A · ' + player_a['name'], 'B · ' + player_b['name'],
+                        'Δ (A − B)', 'Meglio'], rows)
+    return (f'<div class="vpanel" style="margin:2px 0 8px">'
+            f'<div class="vpanel-title">Confronto efficienze · '
+            f'{_esc(player_a["name"])} vs {_esc(player_b["name"])}</div>'
+            f'<div class="cmp-head">{card(player_a, actions_a, "a")}{card(player_b, actions_b, "b")}</div>'
+            f'{"".join(bars)}{table}</div>')
+
+
 def _font(size, bold=True):
     names = ['DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf']
     roots = ['/usr/share/fonts/truetype/dejavu/', '/usr/share/fonts/dejavu/',
@@ -1767,6 +1856,32 @@ def theme_css():
     .vbar-meta {font-size:.68rem;color:#9fe0d5;white-space:nowrap;}
     .vbar-row.mvp .vbar-name {color:#ffe6a8;}
     .vbar-row.mvp .vbar-track {border-color:#ffcf4a;box-shadow:inset 0 0 0 1px #ffcf4a;}
+    /* ---------- confronto fra due giocatrici ---------- */
+    .cmp-head {display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;}
+    .cmp-card {background:#0d6157;border:1px solid #1d7d70;border-radius:12px;padding:7px 10px;}
+    .cmp-card.a {border-color:#2fa295;}
+    .cmp-card.b {border-color:#eda32a;}
+    .cmp-who {display:flex;align-items:center;font-size:.9rem;font-weight:800;color:#fff;}
+    .cmp-tag {display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;
+        border-radius:5px;font-size:.62rem;font-weight:800;margin-right:6px;flex:0 0 18px;}
+    .cmp-tag.a {background:#2fa295;color:#04231f;}
+    .cmp-tag.b {background:#eda32a;color:#3a2400;}
+    .cmp-nums {display:flex;gap:6px;flex-wrap:wrap;margin-top:5px;}
+    .cmp-nums div {background:rgba(0,0,0,.22);border-radius:7px;padding:2px 8px;text-align:center;min-width:48px;}
+    .cmp-nums b {display:block;font-size:.92rem;color:#fff;line-height:1.15;}
+    .cmp-nums span {font-size:.56rem;color:#9fe0d5;text-transform:uppercase;letter-spacing:.04em;}
+    .cmp-row {display:grid;grid-template-columns:96px 1fr;gap:8px;align-items:center;padding:2px 0;}
+    .cmp-label {font-size:.74rem;color:#cdf3ec;font-weight:700;}
+    .cmp-lines {display:flex;flex-direction:column;gap:3px;}
+    .cmp-line {display:grid;grid-template-columns:22px 1fr 52px;gap:6px;align-items:center;}
+    .cmp-track {position:relative;height:13px;background:#083f39;border:1px solid #1d7d70;
+        border-radius:5px;overflow:hidden;}
+    .cmp-fill {position:absolute;top:0;bottom:0;border-radius:4px;}
+    .cmp-fill.a {background:#2fa295;}
+    .cmp-fill.b {background:#eda32a;}
+    .cmp-zero {position:absolute;top:0;bottom:0;width:0;border-left:1px dashed #cdeee8;opacity:.75;}
+    .cmp-num {font-size:.72rem;font-weight:800;text-align:right;color:#eafffb;}
+    .cmp-n {font-size:.62rem;color:#9fe0d5;}
     </style>"""
 
 
@@ -2390,7 +2505,8 @@ def main():
                        'quale partita analizzare.')
 
         st.markdown('<div style="height:6px"></div>', unsafe_allow_html=True)
-        tabs = st.tabs(['Valutazioni giocatrici', 'Efficienza attacco', 'Fondamentali', 'Tabelle complete'])
+        tabs = st.tabs(['Valutazioni giocatrici', 'Confronto',
+                        'Efficienza attacco', 'Fondamentali', 'Tabelle complete'])
 
         with tabs[0]:
             lineup = {pid for mmid in chosen for court in matches[mmid].get('courts', {}).values()
@@ -2453,6 +2569,39 @@ def main():
             st.markdown(vote_chips(actions), unsafe_allow_html=True)
 
         with tabs[1]:
+            scope = []
+            for p in sorted(data['players'], key=lambda x: x['number']):
+                pa = [a for a in actions if a.get('player_id') == p['id']]
+                if pa:
+                    scope.append((p, pa))
+            if len(scope) < 2:
+                st.info('Servono almeno due giocatrici con azioni registrate in questa analisi per fare il confronto.')
+            else:
+                ranked = sorted(scope, key=lambda x: (rating_index(x[1]) or 0, len(x[1])), reverse=True)
+                options = [p['id'] for p, _ in ranked]
+                sig = str(abs(hash(tuple(options))) % 99991)
+                columns = st.columns(2)
+                id_a = columns[0].selectbox('Giocatrice A', options, index=0,
+                                            format_func=lambda x: label_player(players[x]),
+                                            key='compare_a_' + sig)
+                default_b = 1 if options[1] != id_a else next(i for i, o in enumerate(options) if o != id_a)
+                id_b = columns[1].selectbox('Giocatrice B', options, index=default_b,
+                                            format_func=lambda x: label_player(players[x]),
+                                            key='compare_b_' + sig)
+                if id_a == id_b:
+                    st.warning('Scegli due giocatrici diverse: al momento A e B sono la stessa giocatrice.')
+                else:
+                    acts_a = [a for a in actions if a.get('player_id') == id_a]
+                    acts_b = [a for a in actions if a.get('player_id') == id_b]
+                    st.markdown(comparison_html(players[id_a], players[id_b], acts_a, acts_b),
+                                unsafe_allow_html=True)
+                    st.caption('Le barre di A (verde acqua) e B (arancio) usano la stessa scala per ogni fondamentale, '
+                               'con la linea tratteggiata sullo zero: a destra i valori positivi, a sinistra i negativi. '
+                               'Δ = A − B; “Meglio” dice chi ha il valore più alto in quel fondamentale. '
+                               'Val ed Eff in testa sono la media dei voti su 100 e l’efficienza su tutte le azioni; '
+                               'i fondamentali usano le stesse efficienze della tabella Valutazioni giocatrici.')
+
+        with tabs[2]:
             by_id = {a['id']: a for a in data['actions']}
 
             def setter_of(action):
@@ -2517,7 +2666,7 @@ def main():
             else:
                 st.info('Nessun attacco nei filtri selezionati.')
 
-        with tabs[2]:
+        with tabs[3]:
             filters = st.columns(4)
             skill = filters[0].selectbox('Fondamentale', SKILL_ORDER, key='fun_skill')
             tipo = filters[1].selectbox('Tipo / esito', ['Tutti'] + OUTCOMES[skill], key='fun_tipo_' + skill,
@@ -2572,7 +2721,7 @@ def main():
                 st.markdown(vote_chips(subset), unsafe_allow_html=True)
                 st.caption('Valutazioni del fondamentale scelto. Il filtro “Tipo” restringe a un esito, “Voto” a un livello della griglia.')
 
-        with tabs[3]:
+        with tabs[4]:
             scoped_matches = {mmid: matches[mmid] for mmid in chosen}
             scoped_data = dict(data)
             scoped_data['actions'] = actions
