@@ -1245,6 +1245,66 @@ def vote_counts(actions):
     return Counter(vote_of(a) for a in actions)
 
 
+def mvp_of(actions, minimum_share=0.10):
+    '''MVP: Val media più alta fra chi ha giocato almeno il 10% delle azioni (minimo 3).
+    A parità contano efficienza, punti, meno errori e più azioni.'''
+    per_player = {}
+    for action in actions or []:
+        pid = action.get('player_id')
+        if pid:
+            per_player.setdefault(pid, []).append(action)
+    if not per_player:
+        return None
+    minimum = max(3, int(round(len(actions) * minimum_share)))
+    eligible = {pid: pa for pid, pa in per_player.items() if len(pa) >= minimum}
+    if not eligible:
+        best = max(len(pa) for pa in per_player.values())
+        eligible = {pid: pa for pid, pa in per_player.items() if len(pa) == best}
+
+    def rank(item):
+        pid, pa = item
+        stats = statistics(pa)
+        return (rating_index(pa) or 0, efficiency_index(pa) or 0,
+                stats['Punti rilevati'], -stats['Errori / attacchi murati'], len(pa))
+
+    pid, pa = max(eligible.items(), key=rank)
+    stats = statistics(pa)
+    return {'player_id': pid, 'actions': len(pa), 'rating': rating_index(pa),
+            'efficiency': efficiency_index(pa), 'points': stats['Punti rilevati'],
+            'errors': stats['Errori / attacchi murati'],
+            'share': round(100 * len(pa) / len(actions)) if actions else 0}
+
+
+def mvp_short(mvp, players):
+    '''MVP in una riga di tabella: etichetta dorata, numero e nome.'''
+    p = players.get(mvp['player_id']) if mvp else None
+    if not p:
+        return '<span class="na">—</span>'
+    return f'<span class="mvp-tag" style="margin:0 5px 0 0">★ MVP</span>#{p["number"]} {_esc(p["name"])}'
+
+
+def mvp_card_html(mvp, players, label='MVP della partita'):
+    '''Riquadro dorato in evidenza con la giocatrice MVP e i suoi numeri.'''
+    p = players.get(mvp['player_id']) if mvp else None
+    if not p:
+        return ''
+    shirt = f'<span class="shirt{" lib" if p["role"] == "Libero" else ""}">{p["number"]}</span>'
+    eff = '—' if mvp['efficiency'] is None else f'{mvp["efficiency"]:+.0f}%'
+    val = '—' if mvp['rating'] is None else f'{mvp["rating"]:.0f}'
+    return (f'<div class="mvp-card">'
+            f'<div class="mvp-head"><span class="mvp-badge">★ MVP</span>'
+            f'<span class="mvp-when">{_esc(label)}</span></div>'
+            f'<div class="mvp-name">{shirt}{_esc(p["name"])}'
+            f'<span class="role">{p["role"]}</span></div>'
+            f'<div class="mvp-nums">'
+            f'<div><b>{val}</b><span>Val</span></div>'
+            f'<div><b>{eff}</b><span>Eff</span></div>'
+            f'<div><b>{mvp["points"]}</b><span>Punti</span></div>'
+            f'<div><b>{mvp["errors"]}</b><span>Errori</span></div>'
+            f'<div><b>{mvp["actions"]}</b><span>Azioni ({mvp["share"]}%)</span></div>'
+            f'</div></div>')
+
+
 def _font(size, bold=True):
     names = ['DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf']
     roots = ['/usr/share/fonts/truetype/dejavu/', '/usr/share/fonts/dejavu/',
@@ -1479,11 +1539,13 @@ def _zone_map_image(rows, label='azioni'):
     return img
 
 
-def table_html(headers, rows, extra=''):
+def table_html(headers, rows, extra='', row_classes=None):
     head = ''.join(f'<th>{_esc(str(h))}</th>' for h in headers)
     body = []
     for index, row in enumerate(rows):
         cls = 'odd' if index % 2 else 'even'
+        if row_classes and index < len(row_classes) and row_classes[index]:
+            cls += ' ' + row_classes[index]
         body.append(f'<tr class="{cls}">' + ''.join(f'<td>{cell}</td>' for cell in row) + '</tr>')
     return (f'<div class="vtable-wrap"><table class="vtable {extra}">'
             f'<thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody></table></div>')
@@ -1633,6 +1695,24 @@ def theme_css():
     .dlg-head {font-size:1rem;font-weight:800;color:#fff;}
     .dlg-head span {display:block;font-size:.72rem;font-weight:500;color:#9fe0d5;}
     .hint {background:#0b5750;border:1px dashed #2fa295;border-radius:10px;padding:8px 10px;font-size:.75rem;color:#cdf3ec;}
+    /* ---------- MVP ---------- */
+    .mvp-card {display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin:4px 0 8px;padding:9px 12px;
+        background:linear-gradient(100deg,#5c4300,#0b5750 70%);border:1px solid #ffcf4a;border-radius:14px;}
+    .mvp-card .mvp-head {display:flex;align-items:center;gap:8px;}
+    .mvp-card .mvp-when {font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#ffe6a8;}
+    .mvp-badge {display:inline-block;background:#ffcf4a;color:#3a2400;font-weight:800;border-radius:7px;
+        padding:2px 8px;font-size:.7rem;letter-spacing:.08em;}
+    .mvp-card .mvp-name {display:flex;align-items:center;font-size:1.05rem;font-weight:800;color:#fff;}
+    .mvp-card .mvp-nums {display:flex;gap:7px;flex-wrap:wrap;margin-left:auto;}
+    .mvp-card .mvp-nums div {background:rgba(0,0,0,.28);border:1px solid #d8a51f;border-radius:8px;
+        padding:3px 9px;text-align:center;min-width:58px;}
+    .mvp-card .mvp-nums b {display:block;font-size:.98rem;color:#fff;line-height:1.15;}
+    .mvp-card .mvp-nums span {font-size:.58rem;color:#ffe6a8;text-transform:uppercase;letter-spacing:.05em;}
+    .mvp-tag {display:inline-block;background:#ffcf4a;color:#3a2400;font-weight:800;font-size:.6rem;
+        letter-spacing:.06em;border-radius:5px;padding:1px 4px;margin-left:5px;}
+    table.vtable tr.mvp td {background:#4a3f10!important;box-shadow:inset 0 1px 0 #ffcf4a,inset 0 -1px 0 #ffcf4a;}
+    table.vtable tr.mvp td:first-child {box-shadow:inset 4px 0 0 #ffcf4a,inset 0 1px 0 #ffcf4a,inset 0 -1px 0 #ffcf4a;}
+    table.vtable tr.mvp:hover td {background:#5d4f14!important;}
     </style>"""
 
 
@@ -2144,6 +2224,7 @@ def main():
                          date.fromisoformat(match['date']).strftime('%d/%m/%y'),
                          _esc(match.get('competition') or '—'),
                          match_result(match), sets_txt,
+                         mvp_short(mvp_of(own_all), players),
                          len(own_all), len(own),
                          show_pct(efficiency_index(own)) if own else '<span class="na">—</span>',
                          (f'{rating_index(own):.0f}' if own else '<span class="na">—</span>')])
@@ -2159,7 +2240,7 @@ def main():
                     · efficienza {show_pct(efficiency_index(actions))} · valutazione {rating_index(actions):.0f}</div>
             </div>
             <table class="vtable" style="margin-top:8px"><thead><tr><th>Avversaria</th><th>Data</th><th>Competizione</th>
-            <th>Risultato</th><th>Set</th><th>Azioni</th><th>Nell’ambito</th><th>Eff</th><th>Val</th></tr></thead>
+            <th>Risultato</th><th>Set</th><th>MVP</th><th>Azioni</th><th>Nell’ambito</th><th>Eff</th><th>Val</th></tr></thead>
             <tbody>{body}</tbody></table>
         </div>'''
 
@@ -2243,12 +2324,13 @@ def main():
                              _esc(match['opponent']), _esc(match.get('competition') or '—'),
                              match_result(match),
                              ' · '.join(f'{x["us"]}-{x["them"]}' for x in played) or '—',
+                             mvp_short(mvp_of(own), players),
                              len(own),
                              show_pct(efficiency_index(own)) if own else '<span class="na">—</span>',
                              (f'{rating_index(own):.0f}' if own else '<span class="na">—</span>'),
                              'sì' if mid in chosen else 'no'])
             st.markdown(table_html(['#', 'Data', 'Avversaria', 'Competizione', 'Risultato', 'Set',
-                                    'Azioni', 'Eff', 'Val', 'Nell’analisi'], rows),
+                                    'MVP', 'Azioni', 'Eff', 'Val', 'Nell’analisi'], rows),
                         unsafe_allow_html=True)
             st.caption('Qui compaiono tutte le partite salvate. Usa i pulsanti in alto per scegliere '
                        'quale partita analizzare.')
@@ -2259,15 +2341,19 @@ def main():
         with tabs[0]:
             lineup = {pid for mmid in chosen for court in matches[mmid].get('courts', {}).values()
                       for pid in court.values() if pid}
+            mvp = mvp_of(actions)
             rows = []
+            row_classes = []
             totals = []
             for p in sorted(data['players'], key=lambda x: x['number']):
                 pa = [a for a in actions if a.get('player_id') == p['id']]
                 if not pa and p['id'] not in lineup:
                     continue
                 stats = statistics(pa)
+                is_mvp = bool(mvp and mvp['player_id'] == p['id'])
                 shirt = (f'<span class="shirt{" lib" if p["role"] == "Libero" else ""}">{p["number"]}</span>'
-                         f'{_esc(p["name"])}<span class="role">{p["role"]}</span>')
+                         f'{_esc(p["name"])}<span class="role">{p["role"]}</span>'
+                         + ('<span class="mvp-tag">★ MVP</span>' if is_mvp else ''))
                 cells = [shirt, show_pct(efficiency_index(pa)),
                          (f'{rating_index(pa):.0f}' if pa else '<span class="na">—</span>'),
                          stats['Punti rilevati'], stats['Errori / attacchi murati'], len(pa)]
@@ -2275,6 +2361,7 @@ def main():
                     subset = [a for a in pa if a['skill'] == skill]
                     cells.append(show_pct(statistics(subset)[SKILL_METRIC[skill]]) if subset else '<span class="na">—</span>')
                 rows.append(cells)
+                row_classes.append('mvp' if is_mvp else '')
             squad = statistics(actions)
             squad_cells = ['<b>Squadra</b>', show_pct(efficiency_index(actions)),
                            (f'{rating_index(actions):.0f}' if actions else '<span class="na">—</span>'),
@@ -2283,12 +2370,24 @@ def main():
                 subset = [a for a in actions if a['skill'] == skill]
                 squad_cells.append(show_pct(statistics(subset)[SKILL_METRIC[skill]]) if subset else '<span class="na">—</span>')
             rows.append(squad_cells)
+            row_classes.append('')
+            if mvp:
+                if len(chosen) == 1:
+                    mvp_label = 'MVP della partita' if set_choice == 'Tutti' else 'MVP del Set ' + str(set_choice)
+                else:
+                    mvp_label = 'MVP di queste ' + str(len(chosen)) + ' partite'
+                card = mvp_card_html(mvp, players, mvp_label)
+                if card:
+                    st.markdown(card, unsafe_allow_html=True)
             st.markdown(table_html(['Giocatrice', 'Eff', 'Val', 'Pt', 'Err', 'Az'] +
-                                   [SKILL_SHORT[s] for s in SKILL_ORDER], rows), unsafe_allow_html=True)
+                                   [SKILL_SHORT[s] for s in SKILL_ORDER], rows,
+                                   row_classes=row_classes), unsafe_allow_html=True)
             st.caption('Eff = somma dei voti (++ 1, + 0,5, / 0, - −0,5, -- −1) per azione, in percentuale: può essere negativa. '
                        'Val = media dei voti portata su 100. Pt = punti (ace, attacchi punto, muri punto). Err = errori e attacchi murati. '
                        'Le colonne dei fondamentali sono le efficienze già usate dall’app: Ricezione (perfette − errori)/ricezioni, '
-                       'Attacco (punti − errori − murati)/attacchi, Palleggio = alzate perfette, Muro (punti − errori)/muri, Difesa = difese positive.')
+                       'Attacco (punti − errori − murati)/attacchi, Palleggio = alzate perfette, Muro (punti − errori)/muri, Difesa = difese positive. '
+                       'MVP = Val più alta fra chi ha giocato almeno il 10% delle azioni (minimo 3): a parità contano efficienza, punti, meno errori e più azioni. '
+                       'La riga dorata è la giocatrice MVP; il riquadro in alto segue i filtri (partita, più partite, set).')
             st.markdown(vote_chips(actions), unsafe_allow_html=True)
 
         with tabs[1]:
