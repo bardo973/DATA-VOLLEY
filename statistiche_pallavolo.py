@@ -1305,6 +1305,49 @@ def mvp_card_html(mvp, players, label='MVP della partita'):
             f'</div></div>')
 
 
+def vote_band_color(value):
+    '''Colore della fascia di voto (stessa scala dei gettoni ++ … --).'''
+    for threshold, key in ((87.5, '++'), (62.5, '+'), (37.5, '/'), (12.5, '-')):
+        if value >= threshold:
+            return VOTE_BG[key]
+    return VOTE_BG['--']
+
+
+def rating_bars_html(entries, title='Valutazioni di tutte le giocatrici'):
+    '''Grafico a barre orizzontali della Val (0–100) di tutte le giocatrici.'''
+    if not entries:
+        return ''
+    ordered = sorted(entries, key=lambda e: (e['rating'] is None, -(e['rating'] or 0), e['number']))
+    body = []
+    for e in ordered:
+        rating = e['rating']
+        width = 0 if rating is None else max(2, min(100, rating))
+        color = '#2a5a55' if rating is None else vote_band_color(rating)
+        shirt = f'<span class="shirt{" lib" if e["role"] == "Libero" else ""}">{e["number"]}</span>'
+        tag = '<span class="mvp-tag">★ MVP</span>' if e.get('mvp') else ''
+        val = '<span class="na">—</span>' if rating is None else f'{rating:.0f}'
+        if rating is None:
+            meta = 'nessuna azione'
+        elif e['eff'] is not None:
+            meta = f'Eff {e["eff"]:+.0f}% · {e["points"]} pt · {e["actions"]} az'
+        else:
+            meta = f'{e["points"]} pt · {e["actions"]} az'
+        body.append(f'<div class="vbar-row{" mvp" if e.get("mvp") else ""}">'
+                    f'<div class="vbar-name">{shirt}<span class="nm">{_esc(e["name"])}</span>{tag}</div>'
+                    f'<div class="vbar-track"><div class="vbar-fill" style="width:{width:.0f}%;background:{color}"></div></div>'
+                    f'<div class="vbar-val">{val}</div>'
+                    f'<div class="vbar-meta">{_esc(meta)}</div></div>')
+    legend = ''.join(
+        f'<span class="vchip small" style="background:{VOTE_BG[v]};'
+        f'{"color:#3a1a06" if v in ("-", "--") else "color:#fff"}">{v}</span>'
+        f'<span>{label}</span>'
+        for v, label in (('++', '88–100'), ('+', '63–87'), ('/', '38–62'), ('-', '13–37'), ('--', '0–12')))
+    return (f'<div class="vpanel" style="margin:2px 0 8px">'
+            f'<div class="vpanel-title">{_esc(title)} · Val 0–100</div>'
+            f'<div class="vbars">{"".join(body)}</div>'
+            f'<div class="legend">Colore = livello medio dei voti: {legend}</div></div>')
+
+
 def _font(size, bold=True):
     names = ['DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf']
     roots = ['/usr/share/fonts/truetype/dejavu/', '/usr/share/fonts/dejavu/',
@@ -1713,6 +1756,17 @@ def theme_css():
     table.vtable tr.mvp td {background:#4a3f10!important;box-shadow:inset 0 1px 0 #ffcf4a,inset 0 -1px 0 #ffcf4a;}
     table.vtable tr.mvp td:first-child {box-shadow:inset 4px 0 0 #ffcf4a,inset 0 1px 0 #ffcf4a,inset 0 -1px 0 #ffcf4a;}
     table.vtable tr.mvp:hover td {background:#5d4f14!important;}
+    /* ---------- grafico a barre delle valutazioni ---------- */
+    .vbars {display:flex;flex-direction:column;gap:5px;}
+    .vbar-row {display:grid;grid-template-columns:minmax(170px,24%) 1fr 38px minmax(120px,16%);gap:8px;align-items:center;}
+    .vbar-name {display:flex;align-items:center;font-size:.8rem;font-weight:700;color:#eafffb;min-width:0;}
+    .vbar-name .nm {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+    .vbar-track {height:22px;background:#083f39;border:1px solid #1d7d70;border-radius:7px;overflow:hidden;}
+    .vbar-fill {height:100%;border-radius:6px;}
+    .vbar-val {font-size:.78rem;font-weight:800;text-align:right;color:#fff;}
+    .vbar-meta {font-size:.68rem;color:#9fe0d5;white-space:nowrap;}
+    .vbar-row.mvp .vbar-name {color:#ffe6a8;}
+    .vbar-row.mvp .vbar-track {border-color:#ffcf4a;box-shadow:inset 0 0 0 1px #ffcf4a;}
     </style>"""
 
 
@@ -2344,6 +2398,7 @@ def main():
             mvp = mvp_of(actions)
             rows = []
             row_classes = []
+            bar_entries = []
             totals = []
             for p in sorted(data['players'], key=lambda x: x['number']):
                 pa = [a for a in actions if a.get('player_id') == p['id']]
@@ -2362,6 +2417,10 @@ def main():
                     cells.append(show_pct(statistics(subset)[SKILL_METRIC[skill]]) if subset else '<span class="na">—</span>')
                 rows.append(cells)
                 row_classes.append('mvp' if is_mvp else '')
+                bar_entries.append({'number': p['number'], 'name': p['name'], 'role': p['role'],
+                                    'rating': rating_index(pa), 'eff': efficiency_index(pa),
+                                    'points': stats['Punti rilevati'], 'actions': len(pa),
+                                    'mvp': is_mvp})
             squad = statistics(actions)
             squad_cells = ['<b>Squadra</b>', show_pct(efficiency_index(actions)),
                            (f'{rating_index(actions):.0f}' if actions else '<span class="na">—</span>'),
@@ -2379,6 +2438,9 @@ def main():
                 card = mvp_card_html(mvp, players, mvp_label)
                 if card:
                     st.markdown(card, unsafe_allow_html=True)
+            chart = rating_bars_html(bar_entries)
+            if chart:
+                st.markdown(chart, unsafe_allow_html=True)
             st.markdown(table_html(['Giocatrice', 'Eff', 'Val', 'Pt', 'Err', 'Az'] +
                                    [SKILL_SHORT[s] for s in SKILL_ORDER], rows,
                                    row_classes=row_classes), unsafe_allow_html=True)
