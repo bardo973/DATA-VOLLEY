@@ -1245,9 +1245,33 @@ def vote_counts(actions):
     return Counter(vote_of(a) for a in actions)
 
 
+MVP_VOTE_OVERRIDE = {'Palleggio': {'/': '-'}}
+
+
+def mvp_action_score(action):
+    '''Punteggio usato solo per l'MVP: il palleggio impreciso (/) conta come quasi errore (-0,5).'''
+    vote = vote_of(action)
+    vote = MVP_VOTE_OVERRIDE.get(action.get('skill'), {}).get(vote, vote)
+    return VOTE_SCORE[vote]
+
+
+def mvp_rating(actions):
+    if not actions:
+        return None
+    mean = sum(mvp_action_score(a) for a in actions) / len(actions)
+    return round((mean + 1) * 50, 0)
+
+
+def mvp_efficiency(actions):
+    if not actions:
+        return None
+    return round(100 * sum(mvp_action_score(a) for a in actions) / len(actions), 1)
+
+
 def mvp_of(actions, minimum_share=0.10):
-    '''MVP: Val media più alta fra chi ha giocato almeno il 10% delle azioni (minimo 3).
-    A parità contano efficienza, punti, meno errori e più azioni.'''
+    '''MVP: Val MVP più alta fra chi ha giocato almeno il 10% delle azioni (minimo 3).
+    A parità contano efficienza, punti, meno errori e più azioni.
+    Per l'MVP il palleggio impreciso conta come quasi errore (vedi MVP_VOTE_OVERRIDE).'''
     per_player = {}
     for action in actions or []:
         pid = action.get('player_id')
@@ -1264,13 +1288,13 @@ def mvp_of(actions, minimum_share=0.10):
     def rank(item):
         pid, pa = item
         stats = statistics(pa)
-        return (rating_index(pa) or 0, efficiency_index(pa) or 0,
+        return (mvp_rating(pa) or 0, mvp_efficiency(pa) or 0,
                 stats['Punti rilevati'], -stats['Errori / attacchi murati'], len(pa))
 
     pid, pa = max(eligible.items(), key=rank)
     stats = statistics(pa)
-    return {'player_id': pid, 'actions': len(pa), 'rating': rating_index(pa),
-            'efficiency': efficiency_index(pa), 'points': stats['Punti rilevati'],
+    return {'player_id': pid, 'actions': len(pa), 'rating': mvp_rating(pa),
+            'efficiency': mvp_efficiency(pa), 'points': stats['Punti rilevati'],
             'errors': stats['Errori / attacchi murati'],
             'share': round(100 * len(pa) / len(actions)) if actions else 0}
 
@@ -1297,8 +1321,8 @@ def mvp_card_html(mvp, players, label='MVP della partita'):
             f'<div class="mvp-name">{shirt}{_esc(p["name"])}'
             f'<span class="role">{p["role"]}</span></div>'
             f'<div class="mvp-nums">'
-            f'<div><b>{val}</b><span>Val</span></div>'
-            f'<div><b>{eff}</b><span>Eff</span></div>'
+            f'<div><b>{val}</b><span>Val MVP</span></div>'
+            f'<div><b>{eff}</b><span>Eff MVP</span></div>'
             f'<div><b>{mvp["points"]}</b><span>Punti</span></div>'
             f'<div><b>{mvp["errors"]}</b><span>Errori</span></div>'
             f'<div><b>{mvp["actions"]}</b><span>Azioni ({mvp["share"]}%)</span></div>'
@@ -2564,7 +2588,8 @@ def main():
                        'Val = media dei voti portata su 100. Pt = punti (ace, attacchi punto, muri punto). Err = errori e attacchi murati. '
                        'Le colonne dei fondamentali sono le efficienze già usate dall’app: Ricezione (perfette − errori)/ricezioni, '
                        'Attacco (punti − errori − murati)/attacchi, Palleggio = alzate perfette, Muro (punti − errori)/muri, Difesa = difese positive. '
-                       'MVP = Val più alta fra chi ha giocato almeno il 10% delle azioni (minimo 3): a parità contano efficienza, punti, meno errori e più azioni. '
+                       'MVP = Val MVP più alta fra chi ha giocato almeno il 10% delle azioni (minimo 3): a parità contano efficienza, punti, meno errori e più azioni. '
+                       'Per l’MVP il palleggio impreciso (/) conta come quasi errore (−0,5) invece che neutro, così chi palleggia spesso non ha un vantaggio. '
                        'La riga dorata è la giocatrice MVP; il riquadro in alto segue i filtri (partita, più partite, set).')
             st.markdown(vote_chips(actions), unsafe_allow_html=True)
 
